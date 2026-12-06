@@ -1,0 +1,316 @@
+# DILLINGHER AI Video Studio — CI/CD & Development Validation ONLY
+# IMPORTANTE: Este workflow se utiliza exclusivamente para CI/CD, lint, build y
+# pruebas automatizadas con fixtures públicos de FaceFusion. NO es un servicio
+# permanente de procesamiento audiovisual de producción.
+
+name: Dillingher Studio CI & Validation
+
+on:
+  push:
+    branches:
+      - 'arena/**'
+      - 'dillingher/video-studio'
+    paths:
+      - 'studio/**'
+      - 'worker/**'
+      - 'supabase/**'
+      - '.github/workflows/dillingher-studio-ci.yml'
+  workflow_dispatch:
+    inputs:
+      run_engine_acceptance:
+        description: 'Ejecutar prueba real de aceptación FaceFusion (Ghost + EDTalk + FFmpeg, clip 1s)'
+        type: boolean
+        default: true
+      live_vercel_url:
+        description: 'URL HTTPS de Vercel para verificar con Playwright (opcional)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-verify:
+    name: Frontend lint, typecheck & build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: studio
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: studio/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-dist
+          path: studio/dist
+          retention-days: 3
+
+  worker-unit-tests:
+    name: Worker unit tests & FaceFusion safety check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run worker unit & HTTP security tests
+        run: python -m unittest discover -s worker/tests -v
+      - name: Verify content_analyser CRC hash intact (068a6158)
+        run: |
+          python -c "
+          import zlib, pathlib
+          crc = format(zlib.crc32(pathlib.Path('facefusion/content_analyser.py').read_bytes()), '08x')
+          print('content_analyser CRC:', crc)
+          assert crc == '068a6158', f'Unexpected CRC: {crc}'
+          "
+
+  ui-playwright-verify:
+    name: UI responsive screenshots (desktop & mobile)
+    needs: frontend-verify
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Download built dist
+        uses: actions/download-artifact@v4
+        with:
+          name: studio-dist
+          path: studio/dist
+      - name: Install FFmpeg & Playwright Chromium
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null
+          npm install --no-save playwright >/dev/null
+          npx playwright install chromium
+      - name: Generate synthetic media fixtures (zero personal data)
+        run: |
+          mkdir -p /tmp/ui-fixtures /tmp/ui-screenshots
+          ffmpeg -y -v error -f lavfi -i testsrc2=size=640x640:rate=1 -frames:v 1 /tmp/ui-fixtures/synthetic_photo.jpg
+          ffmpeg -y -v error -f lavfi -i testsrc2=size=854x480:rate=24 -t 2 -c:v libx264 -pix_fmt yuv420p /tmp/ui-fixtures/synthetic_video.mp4
+          ffmpeg -y -v error -f lavfi -i sine=frequency=440:duration=2 -ar 48000 /tmp/ui-fixtures/synthetic_audio.wav
+      - name: Capture real desktop & mobile screenshots and test interactive flows
+        env:
+          LIVE_URL: ${{ inputs.live_vercel_url }}
+        run: |
+          node - <<'EOF'
+          const { chromium } = require('/tmp/pw/node_modules/playwright');
+          const { spawn } = require('child_process');
+          const http = require('http');
+          const fs = require('fs');
+          const path = require('path');
+
+          async function startLocalServer(distDir) {
+            const mime = { '.html': 'text/html; charset=utf-8', '.js': 'application/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' };
+            return new Promise((resolve) => {
+              const server = http.createServer((req, res) => {
+                if (req.url === '/api/health') {
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({
+                    service: 'dillingher-ai-video-studio',
+                    timestamp: new Date().toISOString(),
+                    environment: 'production',
+                    mode: 'unconfigured',
+                    configured: false,
+                    storageReady: false,
+                    workersOnline: 0,
+                    workers: [],
+                    engineStatus: 'unconfigured',
+                    pinRequired: false,
+                    ttlMinutes: 30,
+                    costTier: 'USD 0 (Vercel Hobby)',
+                    limits: { photoMaxMb: 15, videoMaxMb: 50, audioMaxMb: 50, vercelProxyMaxMb: 4.2 },
+                    safetyControls: { facefusionContentAnalyserIntact: true, privateTemporaryStorage: true, automaticCleanupEnabled: true, simulatedStatesDisabled: true },
+                    blockers: ['Motor externo no conectado en este entorno de prueba.'],
+                  }));
+                  return;
+                }
+                if (req.url === '/api/jobs' && req.method === 'POST') {
+                  res.writeHead(503, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({
+                    code: 'ENGINE_NOT_CONFIGURED',
+                    status: 'error',
+                    error: 'Motor de procesamiento no conectado en este despliegue. No se simulan procesos ni videos.',
+                  }));
+                  return;
+                }
+                let filePath = path.join(distDir, req.url === '/' ? 'index.html' : req.url.split('?')[0]);
+                if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+                  filePath = path.join(distDir, 'index.html');
+                }
+                const ext = path.extname(filePath);
+                res.writeHead(200, { 'Content-Type': mime[ext] || 'application/octet-stream' });
+                fs.createReadStream(filePath).pipe(res);
+              });
+              server.listen(0, '127.0.0.1', () => {
+                resolve({ server, url: `http://127.0.0.1:${server.address().port}` });
+              });
+            });
+          }
+
+          (async () => {
+            const liveUrl = (process.env.LIVE_URL || '').trim();
+            const summary = { liveUrlChecked: null, liveHttpStatus: null, liveTitle: null, liveSsoProtected: false, localChecks: {} };
+
+            const browser = await chromium.launch();
+            if (liveUrl) {
+              const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+              const page = await ctx.newPage();
+              const resp = await page.goto(liveUrl, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => null);
+              summary.liveUrlChecked = liveUrl;
+              summary.liveHttpStatus = resp ? resp.status() : null;
+              summary.liveTitle = await page.title().catch(() => '');
+              const bodyText = await page.evaluate(() => document.body.innerText.slice(0, 300)).catch(() => '');
+              summary.liveSsoProtected = summary.liveHttpStatus === 401 || /vercel.*authentication|log in to vercel/i.test(summary.liveTitle + ' ' + bodyText);
+              await page.screenshot({ path: '/tmp/ui-screenshots/live-vercel-desktop.png', fullPage: true });
+              await ctx.close();
+            }
+
+            // Capture full interactive screenshots (using liveUrl if public, else dist server)
+            const { server, url: localUrl } = await startLocalServer(path.resolve('studio/dist'));
+            const targetUrl = (liveUrl && !summary.liveSsoProtected && summary.liveHttpStatus === 200) ? liveUrl : localUrl;
+            summary.screenshotSource = targetUrl;
+
+            const dCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+            const dPage = await dCtx.newPage();
+            const consoleErrors = [];
+            dPage.on('pageerror', (e) => consoleErrors.push(e.message));
+            await dPage.goto(targetUrl, { waitUntil: 'networkidle' });
+            await dPage.screenshot({ path: '/tmp/ui-screenshots/desktop-01-empty.png', fullPage: true });
+
+            // Upload real synthetic fixtures (photo, video, audio)
+            await dPage.setInputFiles('[data-testid="input-photo"]', '/tmp/ui-fixtures/synthetic_photo.jpg');
+            await dPage.setInputFiles('[data-testid="input-video"]', '/tmp/ui-fixtures/synthetic_video.mp4');
+            await dPage.setInputFiles('[data-testid="input-audio"]', '/tmp/ui-fixtures/synthetic_audio.wav');
+            await dPage.waitForTimeout(1000);
+            await dPage.locator('input[type="checkbox"]').first().check();
+            await dPage.screenshot({ path: '/tmp/ui-screenshots/desktop-02-loaded.png', fullPage: true });
+
+            // Switch to 9:16 vertical mode
+            await dPage.getByRole('button', { name: /9:16 Vertical/i }).click();
+            await dPage.waitForTimeout(300);
+            await dPage.screenshot({ path: '/tmp/ui-screenshots/desktop-03-vertical-9x16.png', fullPage: true });
+
+            // Click Generar video -> verify honest real Error state (no simulation!)
+            await dPage.locator('[data-testid="btn-generate"]').click();
+            await dPage.waitForTimeout(1200);
+            const badgeText = await dPage.locator('[data-testid="pipeline-status-badge"]').innerText();
+            summary.localChecks.generateUnconfiguredBadge = badgeText;
+            summary.localChecks.pageErrors = consoleErrors;
+            await dPage.screenshot({ path: '/tmp/ui-screenshots/desktop-04-honest-error.png', fullPage: true });
+
+            // Licenses & Architecture tabs
+            await dPage.getByRole('button', { name: 'Licencias' }).first().click();
+            await dPage.waitForTimeout(300);
+            await dPage.screenshot({ path: '/tmp/ui-screenshots/desktop-05-licenses.png', fullPage: true });
+
+            await dPage.getByRole('button', { name: /Motor y Deploy/i }).click();
+            await dPage.waitForTimeout(300);
+            await dPage.screenshot({ path: '/tmp/ui-screenshots/desktop-06-architecture.png', fullPage: true });
+            await dCtx.close();
+
+            // Mobile viewport (390x844)
+            const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true });
+            const mPage = await mCtx.newPage();
+            await mPage.goto(targetUrl, { waitUntil: 'networkidle' });
+            const overflowX = await mPage.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+            summary.localChecks.mobileOverflowX = overflowX;
+            await mPage.screenshot({ path: '/tmp/ui-screenshots/mobile-01-studio.png', fullPage: true });
+            await mCtx.close();
+
+            await browser.close();
+            server.close();
+            fs.writeFileSync('/tmp/ui-screenshots/ui-summary.json', JSON.stringify(summary, null, 2));
+            console.log(JSON.stringify(summary, null, 2));
+            if (consoleErrors.length > 0) process.exit(1);
+          })();
+          EOF
+      - name: Upload UI verification screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: studio-ui-screenshots
+          path: /tmp/ui-screenshots
+          retention-days: 7
+
+  facefusion-engine-acceptance:
+    name: Real FaceFusion acceptance test (1s public clip)
+    needs: worker-unit-tests
+    if: github.event_name == 'workflow_dispatch' && inputs.run_engine_acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install FFmpeg
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg curl
+      - name: Install FaceFusion 3.9.2 CPU runtime (untouched install.py)
+        run: python install.py default --skip-conda
+      - name: Run 11-point real acceptance suite (yunet + ghost_2_256 + edtalk_256 + uvr_mdxnet + ffmpeg)
+        run: |
+          python worker/acceptance_test.py \
+            --out-dir /tmp/dillingher-acceptance \
+            --clip-seconds 1 \
+            --resolution 480p \
+            --aspect-ratio 16:9 \
+            --timeout-seconds 1200
+      - name: Write summary
+        if: always()
+        run: |
+          python - <<'EOF'
+          import json, os, pathlib
+          p = pathlib.Path('/tmp/dillingher-acceptance/acceptance-report.json')
+          if not p.is_file():
+              print('No acceptance report generated.')
+              raise SystemExit(0)
+          r = json.loads(p.read_text(encoding='utf-8'))
+          lines = [
+              '## DILLINGHER AI Video Studio — Reporte real de aceptación (FaceFusion 3.9.2)',
+              '',
+              f'- **Estados reales observados**: `{" -> ".join(r.get("observedStates", []))}`',
+              f'- **Resultado global**: {"✅ TODAS APROBADAS" if r.get("allPassed") else "❌ CON FALLOS"}',
+              '',
+              '| # | Prueba | Estado | Detalle |',
+              '|---|---|---|---|',
+          ]
+          for t in r.get('tests', []):
+              icon = '✅ PASS' if t['passed'] else '❌ FAIL'
+              detail = str(t['detail']).replace('|', '\\|')
+              lines.append(f"| {t['id']} | {t['name']} | {icon} | {detail} |")
+          if r.get('outputVideo'):
+              ov = r['outputVideo']
+              lines.extend([
+                  '',
+                  f"**MP4 16:9 generado**: `{ov['filename']}` — {ov['width']}×{ov['height']}, {ov['durationSec']:.2f}s, `{ov['videoCodec']}/{ov['audioCodec']}`, {ov['sizeBytes']} bytes, SHA-256 `{ov['sha256']}`",
+              ])
+          if r.get('outputVideoVertical'):
+              vv = r['outputVideoVertical']
+              lines.append(f"**MP4 9:16 generado**: `{vv['filename']}` — {vv['width']}×{vv['height']}, {vv['durationSec']:.2f}s, {vv['sizeBytes']} bytes")
+          text = '\n'.join(lines) + '\n'
+          summary_file = os.environ.get('GITHUB_STEP_SUMMARY')
+          if summary_file:
+              pathlib.Path(summary_file).write_text(text, encoding='utf-8')
+          print(text)
+          EOF
+      - name: Upload synthetic acceptance MP4 & JSON report (public fixtures only)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dillingher-acceptance-results
+          path: /tmp/dillingher-acceptance
+          retention-days: 7
