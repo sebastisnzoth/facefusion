@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { getServerConfig } from '../../_lib/config';
+import { getServerConfig, isPullQueueMode } from '../../_lib/config';
+import { deleteQueueJob, getQueueJob } from '../../_lib/queueBackend';
 import { extractJobToken, isValidJobId, setNoStoreHeaders } from '../../_lib/security';
 import { deleteSupabaseJob, getSupabaseJob } from '../../_lib/supabaseBackend';
 import { fetchWorker, workerHeaders } from '../../_lib/workerProxy';
@@ -29,6 +30,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   if (req.method === 'GET') {
+    if (isPullQueueMode(config.mode)) {
+      const result = await getQueueJob(config, jobId, token);
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+      return res.status(200).json(result.job);
+    }
     if (config.mode === 'supabase') {
       const result = await getSupabaseJob(config, jobId, token);
       if (!result.ok) {
@@ -52,6 +60,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   if (req.method === 'DELETE') {
+    if (isPullQueueMode(config.mode)) {
+      const result = await deleteQueueJob(config, jobId, token);
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
+      }
+      return res.status(200).json({
+        deleted: true,
+        jobId: result.jobId,
+        deletedObjects: result.deletedObjects,
+        message: 'Archivos temporales privados eliminados permanentemente.',
+      });
+    }
     if (config.mode === 'supabase') {
       const result = await deleteSupabaseJob(config, jobId, token);
       if (!result.ok) {

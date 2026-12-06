@@ -1,7 +1,14 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getServerConfig, MAX_BYTES, type MediaKind } from '../../_lib/config';
 import { validateMagicBytes } from '../../_lib/magicBytes';
-import { extractJobToken, isValidJobId, readRawBody, setNoStoreHeaders } from '../../_lib/security';
+import {
+  extractJobToken,
+  isValidJobId,
+  parseChunkHeaders,
+  readRawBody,
+  setNoStoreHeaders,
+  sha256HexBuffer,
+} from '../../_lib/security';
 import { fetchWorker, workerHeaders } from '../../_lib/workerProxy';
 
 export const config = {
@@ -37,22 +44,49 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const serverConfig = getServerConfig();
   if (serverConfig.mode !== 'worker_http') {
-    return res.status(400).json({
-      error:
-        serverConfig.mode === 'supabase'
-          ? 'En modo Supabase debés subir directamente a la URL privada firmada devuelta por POST /api/jobs.'
-          : 'No hay backend configurado en Vercel.',
-    });
+    const hint =
+      serverConfig.mode === 'unconfigured'
+        ? 'No hay backend configurado en Vercel.'
+        : `En modo ${serverConfig.mode} la transferencia se realiza directamente al almacenamiento privado autenticado devuelto por POST /api/jobs.`;
+    return res.status(400).json({ code: 'USE_DIRECT_UPLOAD', error: hint });
   }
 
+  const chunkMeta = parseChunkHeaders(req);
+  if (!chunkMeta.ok) {
+    return res.status(400).json({ code: 'INVALID_CHUNK_HEADERS', error: chunkMeta.error });
+  }
+  const meta = chunkMeta.value;
+
   try {
-    const buffer = await readRawBody(req, Math.floor(MAX_BYTES.vercelProxyLimit));
-    const check = validateMagicBytes(kind, buffer);
-    if (!check.valid) {
-      return res.status(422).json({
-        code: 'INVALID_MAGIC_BYTES',
-        error: check.reason || 'Firma binaria del archivo inválida.',
-      });
+    const maxPerReq = meta.isChunked
+      ? Math.floor(MAX_BYTES.chunkMaxBytes)
+      : Math.floor(MAX_BYTES.vercelProxyLimit);
+    const buffer = await readRawBody(req, maxPerReq);
+
+    if (buffer.byteLength === 0) {
+      return res.status(400).json({ error: 'Cuerpo binario vacío (0 bytes).' });
+    }
+
+    // Verify per-chunk SHA-256 integrity when provided by the client
+    if (meta.chunkSha256) {
+      const actualSha = sha256HexBuffer(buffer);
+      if (actualSha !== meta.chunkSha256) {
+        return res.status(422).json({
+          code: 'CHUNK_HASH_MISMATCH',
+          error: `Integridad SHA-256 fallida en fragmento ${meta.chunkIndex + 1}/${meta.totalChunks}.`,
+        });
+      }
+    }
+
+    // Validate binary magic bytes immediately on full uploads or the first chunk (fail fast)
+    if (!meta.isChunked || meta.chunkIndex === 0) {
+      const check = validateMagicBytes(kind, buffer);
+      if (!check.valid) {
+        return res.status(422).json({
+          code: 'INVALID_MAGIC_BYTES',
+          error: check.reason || 'Firma binaria del archivo inválida.',
+        });
+      }
     }
 
     const filenameHeader =
@@ -62,15 +96,25 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ? req.headers['content-type']
         : 'application/octet-stream';
 
+    const extraHeaders: Record<string, string> = {
+      'Content-Type': contentType,
+      'X-File-Name': filenameHeader,
+    };
+    if (meta.isChunked) {
+      extraHeaders['X-Upload-Id'] = meta.uploadId;
+      extraHeaders['X-Chunk-Index'] = String(meta.chunkIndex);
+      extraHeaders['X-Total-Chunks'] = String(meta.totalChunks);
+      if (meta.chunkSha256) {
+        extraHeaders['X-Chunk-Sha256'] = meta.chunkSha256;
+      }
+    }
+
     const upstream = await fetchWorker(
       serverConfig,
       `/api/jobs/${jobId}/upload?kind=${encodeURIComponent(kind)}`,
       {
         method: 'PUT',
-        headers: workerHeaders(serverConfig, token, {
-          'Content-Type': contentType,
-          'X-File-Name': filenameHeader,
-        }),
+        headers: workerHeaders(serverConfig, token, extraHeaders),
         body: new Uint8Array(buffer),
         timeoutMs: 25_000,
       },
@@ -84,7 +128,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(413).json({
         code: 'VERCEL_BODY_LIMIT',
         error:
-          'El archivo supera el límite de 4.2 MB de proxy serverless en Vercel Hobby. Para videos más grandes, usá modo Supabase (carga directa con URL firmada hasta 50 MB) o ejecutá la interfaz conectada localmente al worker.',
+          'Fragmento o archivo superior al límite de Vercel Hobby (4.2 MB por solicitud). Enviá en fragmentos autenticados de 3.5 MB (X-Upload-Id / X-Chunk-Index / X-Total-Chunks).',
       });
     }
     const message = err instanceof Error ? err.message : 'Error subiendo archivo al worker.';

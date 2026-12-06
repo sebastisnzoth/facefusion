@@ -102,24 +102,40 @@ export interface WorkerInfo {
   ffmpegAvailable?: boolean;
 }
 
+export type BackendMode =
+  | 'upstash_s3'
+  | 'upstash_blob'
+  | 'vercel_blob'
+  | 'supabase'
+  | 'worker_http'
+  | 'unconfigured';
+
 export interface HealthResponse {
   service: string;
   timestamp: string;
   environment: string;
-  mode: 'worker_http' | 'supabase' | 'unconfigured';
+  mode: BackendMode;
   configured: boolean;
   storageReady: boolean;
+  queueReady?: boolean;
+  queueDepth?: number;
   workersOnline: number;
   workers: WorkerInfo[];
   engineStatus: 'online' | 'waiting_worker' | 'offline' | 'unconfigured' | 'error';
   pinRequired: boolean;
   ttlMinutes: number;
   costTier: string;
+  uploadCapabilities?: {
+    chunkedEnabled: boolean;
+    chunkSizeMb: number;
+    directUploadEnabled: boolean;
+  };
   limits: {
     photoMaxMb: number;
     videoMaxMb: number;
     audioMaxMb: number;
     vercelProxyMaxMb: number;
+    chunkSizeMb?: number;
   };
   safetyControls: {
     facefusionContentAnalyserIntact: boolean;
@@ -148,8 +164,11 @@ export interface StudioFormConfig {
 export interface UploadTarget {
   url: string;
   method: 'PUT' | 'POST';
-  strategy: 'direct_signed' | 'api_proxy';
+  strategy: 'direct_signed' | 'vercel_blob_client' | 'direct_worker' | 'api_proxy' | 'chunked_proxy';
   contentType: string;
+  pathname?: string;
+  clientToken?: string;
+  chunkSizeBytes?: number;
 }
 
 export interface CreateJobResponse {

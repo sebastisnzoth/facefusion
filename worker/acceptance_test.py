@@ -67,13 +67,107 @@ def http_call(
         return err.code, dict(err.headers.items()), err.read()
 
 
+def prepare_exact_duration_media(
+    src_video: Path,
+    src_audio: Path,
+    target_seconds: int,
+    work_dir: Path,
+    ensure_video_over_mb: float = 0.0,
+) -> tuple[Path, Path]:
+    """Ensure public FaceFusion fixture video & audio are at least `target_seconds` long.
+    When `ensure_video_over_mb` > 0, encodes at a higher bitrate so the MP4 exceeds Vercel's
+    4.5 MB body limit and genuinely exercises the 3.5 MB authenticated chunked uploader.
+    """
+    vmeta = probe_media_with_ffprobe(src_video)
+    ameta = probe_media_with_ffprobe(src_audio)
+    out_v = src_video
+    out_a = src_audio
+
+    need_reencode_v = (
+        (vmeta.duration_sec or 0.0) < (target_seconds - 0.1)
+        or (ensure_video_over_mb > 0 and src_video.stat().st_size < int(ensure_video_over_mb * 1024 * 1024))
+    )
+    if need_reencode_v:
+        out_v = work_dir / f'target_{target_seconds}s.mp4'
+        cmd = [
+            'ffmpeg', '-y', '-v', 'error',
+            '-stream_loop', '-1', '-i', str(src_video),
+            '-t', str(target_seconds),
+            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-r', '25',
+        ]
+        if ensure_video_over_mb > 0:
+            # Target bitrate slightly above requested MB over target_seconds
+            kbps = max(2500, int((ensure_video_over_mb * 8 * 1024 * 1.18) / max(1, target_seconds)))
+            cmd += [
+                '-b:v', f'{kbps}k', '-minrate', f'{kbps}k', '-maxrate', f'{kbps + 800}k',
+                '-bufsize', f'{kbps * 2}k', '-x264-params', 'nal-hrd=cbr:filler=1',
+            ]
+        else:
+            cmd += ['-preset', 'veryfast', '-crf', '20']
+        cmd += ['-an', '-movflags', '+faststart', str(out_v)]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f'FFmpeg preparando video de {target_seconds}s falló: {proc.stderr[:300]}')
+
+    if (ameta.duration_sec or 0.0) < (target_seconds - 0.1):
+        out_a = work_dir / f'audio_{target_seconds}s.mp3'
+        cmd = [
+            'ffmpeg', '-y', '-v', 'error',
+            '-stream_loop', '-1', '-i', str(src_audio),
+            '-t', str(target_seconds),
+            '-c:a', 'libmp3lame', '-b:a', '128k',
+            str(out_a),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f'FFmpeg preparando audio de {target_seconds}s falló: {proc.stderr[:300]}')
+
+    return out_v, out_a
+
+
+def upload_chunked_video(
+    base_url: str,
+    job_id: str,
+    video_bytes: bytes,
+    filename: str,
+    job_hdr: Dict[str, str],
+    chunk_size: int = 3_500_000,
+) -> tuple[int, int, bytes]:
+    chunks = [video_bytes[i : i + chunk_size] for i in range(0, len(video_bytes), chunk_size)]
+    upload_id = 'acc_' + hashlib.sha256(os.urandom(12)).hexdigest()[:20]
+    last_code = 0
+    last_raw = b''
+    for idx, ch in enumerate(chunks):
+        sha_hex = hashlib.sha256(ch).hexdigest()
+        last_code, _, last_raw = http_call(
+            base_url,
+            'PUT',
+            f'/api/jobs/{job_id}/upload?kind=video',
+            ch,
+            {
+                **job_hdr,
+                'X-File-Name': filename,
+                'X-Upload-Id': upload_id,
+                'X-Chunk-Index': str(idx),
+                'X-Total-Chunks': str(len(chunks)),
+                'X-Chunk-Sha256': sha_hex,
+                'Content-Length': str(len(ch)),
+            },
+        )
+        if last_code != 200:
+            return last_code, len(chunks), last_raw
+    return last_code, len(chunks), last_raw
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description='Run real 11-point acceptance suite.')
     parser.add_argument('--out-dir', default='/tmp/dillingher-acceptance')
-    parser.add_argument('--clip-seconds', type=int, default=1)
+    parser.add_argument('--clip-seconds', type=int, default=3)
+    parser.add_argument('--full-video', action='store_true', help='Enviar testClipSeconds=null (video completo)')
+    parser.add_argument('--force-chunked-mb', type=float, default=0.0, help='Generar video >= N MB para probar subida fragmentada 3.5 MB (>4.5 MB)')
     parser.add_argument('--resolution', default='480p')
     parser.add_argument('--aspect-ratio', default='16:9')
-    parser.add_argument('--timeout-seconds', type=int, default=900)
+    parser.add_argument('--timeout-seconds', type=int, default=1800)
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir).resolve()
@@ -130,11 +224,23 @@ def main() -> int:
             print(f'Descargando fixture oficial {name}...', flush=True)
             download_fixture(url, fixtures_dir / name)
 
+        prep_video, prep_audio = prepare_exact_duration_media(
+            fixtures_dir / 'target-240p.mp4',
+            fixtures_dir / 'source.mp3',
+            args.clip_seconds,
+            fixtures_dir,
+            ensure_video_over_mb=args.force_chunked_mb,
+        )
         photo_bytes = (fixtures_dir / 'source.jpg').read_bytes()
-        video_bytes = (fixtures_dir / 'target-240p.mp4').read_bytes()
-        audio_bytes = (fixtures_dir / 'source.mp3').read_bytes()
+        video_bytes = prep_video.read_bytes()
+        audio_bytes = prep_audio.read_bytes()
+        print(
+            f'Fixtures listos ({args.clip_seconds}s): photo={len(photo_bytes)}B, '
+            f'video={len(video_bytes)}B ({len(video_bytes)/(1024*1024):.2f} MB), audio={len(audio_bytes)}B',
+            flush=True,
+        )
+        t_start = time.monotonic()
 
-        # Also convert audio sample to WAV to verify WAV signature path optionally
         create_body = json.dumps({
             'enableFaceSwap': True,
             'faceSwapperModel': 'ghost_2_256',
@@ -145,7 +251,7 @@ def main() -> int:
             'resolution': args.resolution,
             'aspectRatio': args.aspect_ratio,
             'framingMode': 'cover',
-            'testClipSeconds': args.clip_seconds,
+            'testClipSeconds': None if args.full_video else args.clip_seconds,
             'authorizedConsent': True,
         }).encode('utf-8')
         code, _, raw = http_call(
@@ -165,12 +271,23 @@ def main() -> int:
         )
         record(1, 'Carga de fotografía', c1 == 200, f'HTTP {c1}, {len(photo_bytes)} bytes, {r1.decode(errors="replace")}')
 
-        # Test 2: Video upload
-        c2, _, r2 = http_call(
-            base_url, 'PUT', f'/api/jobs/{job_id}/upload?kind=video', video_bytes,
-            {**job_hdr, 'X-File-Name': 'target-240p.mp4', 'Content-Length': str(len(video_bytes))},
-        )
-        record(2, 'Carga de video MP4', c2 == 200, f'HTTP {c2}, {len(video_bytes)} bytes, {r2.decode(errors="replace")}')
+        # Test 2: Video upload (automatically uses authenticated 3.5 MB SHA-256 chunks when > 3.5 MB or forced)
+        if len(video_bytes) > 3_500_000 or args.force_chunked_mb > 0:
+            c2, n_chunks, r2 = upload_chunked_video(
+                base_url, job_id, video_bytes, prep_video.name, job_hdr, chunk_size=3_500_000
+            )
+            record(
+                2,
+                'Carga de video MP4 (fragmentada SHA-256)',
+                c2 == 200 and n_chunks >= 2,
+                f'HTTP {c2}, {len(video_bytes)} bytes ({len(video_bytes)/(1024*1024):.2f} MB) en {n_chunks} fragmentos de <=3.5 MB, {r2.decode(errors="replace")}',
+            )
+        else:
+            c2, _, r2 = http_call(
+                base_url, 'PUT', f'/api/jobs/{job_id}/upload?kind=video', video_bytes,
+                {**job_hdr, 'X-File-Name': prep_video.name, 'Content-Length': str(len(video_bytes))},
+            )
+            record(2, 'Carga de video MP4', c2 == 200, f'HTTP {c2}, {len(video_bytes)} bytes, {r2.decode(errors="replace")}')
 
         # Test 3: Audio upload
         c3, _, r3 = http_call(
@@ -230,15 +347,29 @@ def main() -> int:
         lip_ok = final_view.get('status') == 'completado' and any(ev['status'] == 'sincronizando_labios' for ev in events)
         record(6, 'Sincronización labial (edtalk_256 + uvr_mdxnet)', lip_ok, f'Estado final={final_view.get("status")}, eventos lip={sum(1 for e in events if e["status"]=="sincronizando_labios")}')
 
-        # Test 7 & 8: Real MP4 export & authenticated download
+        # Test 7 & 8: Real MP4 export, authenticated download & HTTP Range 206
         dl_code, dl_headers, dl_bytes = http_call(base_url, 'GET', f'/api/jobs/{job_id}/download', headers=job_hdr)
+        rng_code, _, rng_bytes = http_call(
+            base_url, 'GET', f'/api/jobs/{job_id}/download', headers={**job_hdr, 'Range': 'bytes=0-1023'}
+        )
         dl_unauth, _, _ = http_call(base_url, 'GET', f'/api/jobs/{job_id}/download', headers=auth_hdr)
-        out_mp4 = out_dir / f'dillingher-acceptance-{args.resolution}-{args.aspect_ratio.replace(":", "x")}.mp4'
+        elapsed_sec = round(time.monotonic() - t_start, 2)
+        report['elapsedSec'] = elapsed_sec
+        report['fullVideoMode'] = bool(args.full_video)
+        out_mp4 = out_dir / f'dillingher-acceptance-{args.clip_seconds}s-{args.resolution}-{args.aspect_ratio.replace(":", "x")}.mp4'
         if dl_code == 200 and dl_bytes:
             out_mp4.write_bytes(dl_bytes)
             meta = probe_media_with_ffprobe(out_mp4)
             sha256 = hashlib.sha256(dl_bytes).hexdigest()
-            export_ok = bool(meta.valid and meta.video_codec == 'h264' and meta.width and meta.height and meta.size_bytes > 0)
+            min_dur = max(0.8, args.clip_seconds - 0.4)
+            export_ok = bool(
+                meta.valid
+                and meta.video_codec == 'h264'
+                and meta.width
+                and meta.height
+                and meta.size_bytes > 0
+                and (meta.duration_sec or 0.0) >= min_dur
+            )
             report['outputVideo'] = {
                 'filename': out_mp4.name,
                 'sizeBytes': meta.size_bytes,
@@ -249,23 +380,24 @@ def main() -> int:
                 'videoCodec': meta.video_codec,
                 'audioCodec': meta.audio_codec,
                 'sha256': sha256,
+                'elapsedSec': elapsed_sec,
             }
             record(
                 7,
-                'Exportación MP4 (FFmpeg H.264/AAC)',
+                f'Exportación MP4 {args.clip_seconds}s (FFmpeg H.264/AAC)',
                 export_ok,
-                f'{meta.width}x{meta.height}, {meta.duration_sec:.2f}s, {meta.video_codec}/{meta.audio_codec}, {meta.size_bytes} bytes',
+                f'{meta.width}x{meta.height}, {meta.duration_sec:.2f}s, {meta.video_codec}/{meta.audio_codec}, {meta.size_bytes} bytes, tiempo={elapsed_sec}s',
             )
             cd_hdr = dl_headers.get('Content-Disposition') or dl_headers.get('content-disposition') or ''
             record(
                 8,
-                'Descarga del resultado MP4',
-                dl_code == 200 and 'attachment' in cd_hdr and len(dl_bytes) == meta.size_bytes,
-                f'HTTP {dl_code}, {len(dl_bytes)} bytes, Content-Disposition={cd_hdr}, sha256={sha256[:16]}...',
+                'Descarga del resultado MP4 (completa + Range 206)',
+                dl_code == 200 and rng_code == 206 and len(rng_bytes) == 1024 and 'attachment' in cd_hdr and len(dl_bytes) == meta.size_bytes,
+                f'HTTP {dl_code}, Range={rng_code} ({len(rng_bytes)}B), {len(dl_bytes)} bytes, sha256={sha256[:16]}...',
             )
 
             # Also verify 9:16 vertical export framing (480x854) from resulting clip
-            vert_mp4 = out_dir / 'dillingher-acceptance-480p-9x16.mp4'
+            vert_mp4 = out_dir / f'dillingher-acceptance-{args.clip_seconds}s-{args.resolution}-9x16.mp4'
             vf_916 = build_ffmpeg_scale_filter(480, 854, 'cover')
             subprocess.run(
                 ['ffmpeg', '-y', '-v', 'error', '-i', str(out_mp4), '-vf', vf_916, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-movflags', '+faststart', str(vert_mp4)],

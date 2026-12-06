@@ -323,6 +323,299 @@ class StoreAndHttpSecurityTests(unittest.TestCase):
         self.assertFalse(p.exists())
         self.assertFalse(store.list_job_dir(job_id).exists())
 
+    def test_chunked_upload_over_4_5mb_with_sha256(self) -> None:
+        import hashlib
+
+        body = json.dumps({
+            'enableFaceSwap': False,
+            'enableLipSync': True,
+            'lipSyncerModel': 'edtalk_256',
+            'lipSyncerWeight': 0.7,
+            'resolution': '480p',
+            'aspectRatio': '16:9',
+            'framingMode': 'cover',
+            'testClipSeconds': 3,
+            'authorizedConsent': True,
+        }).encode('utf-8')
+        code, _, raw = self._req('POST', '/api/jobs', body, {'Content-Type': 'application/json'})
+        self.assertEqual(code, 201)
+        created = json.loads(raw)
+        job_id = created['id']
+        job_token = created['accessToken']
+
+        # Build a 5.25 MB valid-header MP4 payload (exceeds Vercel Hobby 4.5 MB limit)
+        payload = SAMPLE_MP4 + (b'\x00\x01\x02\x03\x04\x05\x06\x07' * (688 * 1024))
+        self.assertGreater(len(payload), int(5.0 * 1024 * 1024))
+        expected_full_sha = hashlib.sha256(payload).hexdigest()
+
+        chunk_size = 2 * 1024 * 1024  # 2 MB chunks -> 3 chunks
+        chunks = [payload[i : i + chunk_size] for i in range(0, len(payload), chunk_size)]
+        self.assertEqual(len(chunks), 3)
+        upload_id = 'testchunkupload01'
+
+        # Reject corrupted SHA-256 on chunk 0
+        bad_code, _, bad_raw = self._req(
+            'PUT',
+            f'/api/jobs/{job_id}/upload?kind=video',
+            chunks[0],
+            {
+                'X-Job-Token': job_token,
+                'X-File-Name': 'large_clip.mp4',
+                'X-Upload-Id': upload_id,
+                'X-Chunk-Index': '0',
+                'X-Total-Chunks': '3',
+                'X-Chunk-Sha256': '0' * 64,
+                'Content-Length': str(len(chunks[0])),
+            },
+        )
+        self.assertEqual(bad_code, 422)
+        self.assertIn(b'CHUNK_HASH_MISMATCH', bad_raw)
+
+        # Reject spoofed magic bytes on chunk 0
+        spoof_data = b'THIS_IS_NOT_AN_MP4_FILE_HEADER_AT_ALL'
+        sp_code, _, _ = self._req(
+            'PUT',
+            f'/api/jobs/{job_id}/upload?kind=video',
+            spoof_data,
+            {
+                'X-Job-Token': job_token,
+                'X-File-Name': 'evil.mp4',
+                'X-Upload-Id': 'spoofupload12345',
+                'X-Chunk-Index': '0',
+                'X-Total-Chunks': '2',
+                'X-Chunk-Sha256': hashlib.sha256(spoof_data).hexdigest(),
+                'Content-Length': str(len(spoof_data)),
+            },
+        )
+        self.assertEqual(sp_code, 422)
+
+        # Upload all 3 valid chunks with exact SHA-256
+        last_resp = {}
+        for idx, ch in enumerate(chunks):
+            c_code, _, c_raw = self._req(
+                'PUT',
+                f'/api/jobs/{job_id}/upload?kind=video',
+                ch,
+                {
+                    'X-Job-Token': job_token,
+                    'X-File-Name': 'large_clip.mp4',
+                    'X-Upload-Id': upload_id,
+                    'X-Chunk-Index': str(idx),
+                    'X-Total-Chunks': str(len(chunks)),
+                    'X-Chunk-Sha256': hashlib.sha256(ch).hexdigest(),
+                    'Content-Length': str(len(ch)),
+                },
+            )
+            self.assertEqual(c_code, 200, f'Chunk {idx} failed: {c_raw!r}')
+            last_resp = json.loads(c_raw)
+            if idx < len(chunks) - 1:
+                self.assertTrue(last_resp['partial'])
+                self.assertFalse(last_resp['uploaded'])
+
+        self.assertTrue(last_resp['uploaded'])
+        self.assertEqual(last_resp['bytes'], len(payload))
+        self.assertEqual(last_resp['chunks'], 3)
+
+        job_dir = self.app.store.list_job_dir(job_id)
+        assembled = job_dir / 'target_video.mp4'
+        self.assertTrue(assembled.is_file())
+        self.assertEqual(stat.S_IMODE(os.stat(assembled).st_mode), 0o600)
+        self.assertEqual(hashlib.sha256(assembled.read_bytes()).hexdigest(), expected_full_sha)
+        # Temporary .chunks_* staging directory must be cleaned up
+        self.assertEqual(list(job_dir.glob('.chunks_*')), [])
+
+        # Clean up
+        code, _, _ = self._req('DELETE', f'/api/jobs/{job_id}', headers={'X-Job-Token': job_token})
+        self.assertEqual(code, 200)
+
+    def test_direct_hmac_signed_upload_cors_and_range_download(self) -> None:
+        import base64
+        import hashlib
+        import hmac
+        import time
+
+        def sign(action: str, jid: str, kind: str, exp: int) -> str:
+            digest = hmac.new(
+                self.server_token.encode('utf-8'),
+                f'{action}:{jid}:{kind}:{exp}'.encode('utf-8'),
+                hashlib.sha256,
+            ).digest()
+            return base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
+
+        self.app.cors_origins = ['https://dillingher-video-studio.vercel.app']
+        body = json.dumps({
+            'enableFaceSwap': True,
+            'faceSwapperModel': 'ghost_2_256',
+            'faceSwapperWeight': 0.75,
+            'enableLipSync': False,
+            'resolution': '480p',
+            'aspectRatio': '16:9',
+            'framingMode': 'cover',
+            'authorizedConsent': True,
+        }).encode('utf-8')
+        code, _, raw = self._req('POST', '/api/jobs', body, {'Content-Type': 'application/json'})
+        self.assertEqual(code, 201)
+        created = json.loads(raw)
+        job_id = created['id']
+        job_token = created['accessToken']
+
+        # Expired signature rejected without Bearer header
+        expired = int(time.time()) - 10
+        bad_sig = sign('upload', job_id, 'photo', expired)
+        c_exp, _, _ = self._req(
+            'PUT',
+            f'/api/jobs/{job_id}/upload?kind=photo&exp={expired}&sig={bad_sig}',
+            SAMPLE_JPEG,
+            {'X-Job-Token': job_token, 'Content-Length': str(len(SAMPLE_JPEG))},
+            include_server_auth=False,
+        )
+        self.assertEqual(c_exp, 401)
+
+        # Valid HMAC signature succeeds WITHOUT Bearer token and emits strict CORS header
+        future = int(time.time()) + 300
+        ok_sig = sign('upload', job_id, 'photo', future)
+        c_ok, hdrs_ok, _ = self._req(
+            'PUT',
+            f'/api/jobs/{job_id}/upload?kind=photo&exp={future}&sig={ok_sig}',
+            SAMPLE_JPEG,
+            {
+                'X-Job-Token': job_token,
+                'X-File-Name': 'direct.jpg',
+                'Origin': 'https://dillingher-video-studio.vercel.app',
+                'Content-Length': str(len(SAMPLE_JPEG)),
+            },
+            include_server_auth=False,
+        )
+        self.assertEqual(c_ok, 200)
+        self.assertEqual(
+            hdrs_ok.get('Access-Control-Allow-Origin') or hdrs_ok.get('access-control-allow-origin'),
+            'https://dillingher-video-studio.vercel.app',
+        )
+
+        # Unlisted origin gets NO CORS header
+        c_opt, hdrs_opt, _ = self._req(
+            'OPTIONS',
+            f'/api/jobs/{job_id}/upload',
+            headers={'Origin': 'https://evil.example.com'},
+            include_server_auth=False,
+        )
+        self.assertEqual(c_opt, 204)
+        self.assertIsNone(hdrs_opt.get('Access-Control-Allow-Origin'))
+
+        # Simulate completed MP4 output on disk to verify HTTP Range 206 + HMAC download
+        out_path = self.app.store.list_job_dir(job_id) / 'output.mp4'
+        out_bytes = SAMPLE_MP4 + b'0123456789ABCDEF' * 16
+        out_path.write_bytes(out_bytes)
+        self.app.store.update_state(
+            job_id,
+            status='completado',
+            progress=100,
+            detail='Listo',
+            output_path=str(out_path),
+            output_size_bytes=len(out_bytes),
+        )
+        dl_sig = sign('download', job_id, 'output', future)
+        c_rng, hdrs_rng, part = self._req(
+            'GET',
+            f'/api/jobs/{job_id}/download?exp={future}&sig={dl_sig}',
+            headers={'X-Job-Token': job_token, 'Range': 'bytes=0-15'},
+            include_server_auth=False,
+        )
+        self.assertEqual(c_rng, 206)
+        self.assertEqual(part, out_bytes[:16])
+        self.assertIn(f'bytes 0-15/{len(out_bytes)}', hdrs_rng.get('Content-Range', ''))
+
+        self._req('DELETE', f'/api/jobs/{job_id}', headers={'X-Job-Token': job_token})
+
+    def test_pull_worker_client_chunked_protocol(self) -> None:
+        import hashlib
+        from http.server import BaseHTTPRequestHandler
+        from worker.pull_worker import StudioPullClient
+
+        state = {'heartbeats': 0, 'chunks': {}, 'updates': []}
+        expected_tok = 'pull-secret-token-1234567890'
+
+        class MockCoordinator(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                if self.headers.get('Authorization') != f'Bearer {expected_tok}':
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                n = int(self.headers.get('Content-Length') or '0')
+                body = json.loads(self.rfile.read(n).decode('utf-8')) if n else {}
+                if self.path == '/api/worker/heartbeat':
+                    state['heartbeats'] += 1
+                    resp = {'ok': True}
+                elif self.path == '/api/worker/claim':
+                    resp = {'job': {'id': '11111111-1111-4111-8111-111111111111', 'config': {}}}
+                elif self.path == '/api/worker/update':
+                    state['updates'].append(body)
+                    resp = {'ok': True}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(resp).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_PUT(self):
+                if self.headers.get('Authorization') != f'Bearer {expected_tok}':
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                n = int(self.headers.get('Content-Length') or '0')
+                data = self.rfile.read(n)
+                sha = self.headers.get('X-Chunk-Sha256')
+                if sha and hashlib.sha256(data).hexdigest() != sha:
+                    self.send_response(422)
+                    self.end_headers()
+                    return
+                idx = int(self.headers.get('X-Chunk-Index', '0'))
+                state['chunks'][idx] = data
+                raw = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), MockCoordinator)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f'http://127.0.0.1:{srv.server_address[1]}'
+            client = StudioPullClient(url, expected_tok, 'unit-pull-worker')
+            client.heartbeat({'executionProvider': 'cpu', 'ready': True, 'ffmpeg': True}, None)
+            self.assertEqual(state['heartbeats'], 1)
+            job = client.claim()
+            self.assertIsNotNone(job)
+
+            # Upload a 1.3 MB file with 512 KB chunkSizeBytes -> 3 SHA-256 verified chunks
+            mp4_file = Path(self.tmp.name) / 'pull_out.mp4'
+            raw_mp4 = SAMPLE_MP4 + (b'\xAA\xBB\xCC\xDD' * (340 * 1024))
+            mp4_file.write_bytes(raw_mp4)
+            client.upload_output(
+                job['id'],
+                {'strategy': 'worker_artifact_chunked', 'url': '/api/worker/artifact?jobId=test&kind=output', 'chunkSizeBytes': 512 * 1024},
+                mp4_file,
+            )
+            self.assertEqual(len(state['chunks']), 3)
+            reassembled = b''.join(state['chunks'][i] for i in sorted(state['chunks']))
+            self.assertEqual(reassembled, raw_mp4)
+
+            client.update(job['id'], 'completado', 100, 'OK', output_ready=True, purge_inputs=True)
+            self.assertEqual(len(state['updates']), 1)
+            self.assertTrue(state['updates'][0]['purgeInputs'])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == '__main__':
     unittest.main()

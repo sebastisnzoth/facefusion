@@ -11,10 +11,15 @@ Ideal for:
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import hmac
 import json
 import os
 import queue
+import re
 import secrets
+import shutil
 import signal
 import socket
 import sys
@@ -23,7 +28,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -48,6 +53,32 @@ from worker.validation import (
 )
 
 CHUNK_SIZE = 256 * 1024
+MAX_CHUNKS_PER_UPLOAD = 128
+UPLOAD_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{8,64}$')
+SHA256_HEX_RE = re.compile(r'^[0-9a-fA-F]{64}$')
+RANGE_RE = re.compile(r'^bytes=(\d*)-(\d*)$')
+
+
+def verify_direct_signature(
+    server_token: Optional[str],
+    action: str,
+    job_id: str,
+    kind: str,
+    exp_str: str,
+    sig: str,
+) -> bool:
+    if not server_token or not exp_str or not sig:
+        return False
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        return False
+    if exp < int(time.time()):
+        return False
+    msg = f'{action}:{job_id}:{kind}:{exp}'.encode('utf-8')
+    digest = hmac.new(server_token.encode('utf-8'), msg, hashlib.sha256).digest()
+    expected = base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
+    return safe_equal(sig.strip(), expected)
 
 
 class StudioWorkerApp:
@@ -58,11 +89,13 @@ class StudioWorkerApp:
         server_token: Optional[str] = None,
         access_pin: Optional[str] = None,
         worker_id: Optional[str] = None,
+        cors_origins: Optional[List[str]] = None,
     ) -> None:
         self.store = PrivateJobStore(data_dir, ttl_minutes=ttl_minutes)
         self.server_token = server_token.strip() if server_token and server_token.strip() else None
         self.access_pin = access_pin.strip() if access_pin and access_pin.strip() else None
         self.worker_id = worker_id or f'local-{socket.gethostname()[:24]}'
+        self.cors_origins = [o.strip().rstrip('/') for o in (cors_origins or []) if o.strip()]
         self.ttl_minutes = ttl_minutes
         self.runtime = is_facefusion_runtime_ready()
         self.job_queue: 'queue.Queue[str]' = queue.Queue()
@@ -254,9 +287,33 @@ def make_handler(app: StudioWorkerApp):
             ts = time.strftime('%H:%M:%S')
             sys.stderr.write(f'[{ts}] [studio-worker] {format % args}\n')
 
+        def _send_cors_headers(self) -> None:
+            origin = self.headers.get('Origin', '').strip().rstrip('/')
+            if origin and origin in app.cors_origins:
+                self.send_header('Access-Control-Allow-Origin', origin)
+                self.send_header('Vary', 'Origin')
+                self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
+                self.send_header(
+                    'Access-Control-Allow-Headers',
+                    'Authorization, Content-Type, X-Job-Token, X-Studio-Pin, X-File-Name, '
+                    'X-Upload-Id, X-Chunk-Index, X-Total-Chunks, X-Chunk-Sha256, Range',
+                )
+                self.send_header(
+                    'Access-Control-Expose-Headers',
+                    'Content-Disposition, Content-Length, Content-Range, Accept-Ranges',
+                )
+                self.send_header('Access-Control-Max-Age', '600')
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_cors_headers()
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
         def _send_json(self, status: int, data: Dict[str, Any]) -> None:
             raw = json.dumps(data, ensure_ascii=False).encode('utf-8')
             self.send_response(status)
+            self._send_cors_headers()
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(raw)))
             self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
@@ -264,17 +321,19 @@ def make_handler(app: StudioWorkerApp):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _check_server_auth(self) -> bool:
+        def _check_server_auth(self, allow_direct_action: Optional[str] = None, job_id: str = '', kind: str = '', qs: Optional[Dict[str, List[str]]] = None) -> bool:
             if not app.server_token:
                 return True
             auth = self.headers.get('Authorization', '')
-            if not auth.startswith('Bearer '):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {'error': 'Token de servidor inválido o ausente.'})
-                return False
-            if not safe_equal(auth[7:].strip(), app.server_token):
-                self._send_json(HTTPStatus.UNAUTHORIZED, {'error': 'Token de servidor inválido.'})
-                return False
-            return True
+            if auth.startswith('Bearer ') and safe_equal(auth[7:].strip(), app.server_token):
+                return True
+            if allow_direct_action and qs:
+                exp = (qs.get('exp') or [''])[0]
+                sig = (qs.get('sig') or [''])[0]
+                if verify_direct_signature(app.server_token, allow_direct_action, job_id, kind, exp, sig):
+                    return True
+            self._send_json(HTTPStatus.UNAUTHORIZED, {'error': 'Token o firma de servidor inválida o ausente.'})
+            return False
 
         def _job_token(self) -> Optional[str]:
             tok = self.headers.get('X-Job-Token', '').strip()
@@ -313,11 +372,12 @@ def make_handler(app: StudioWorkerApp):
                 self._send_json(HTTPStatus.OK, view)
                 return
 
-            # GET /api/jobs/:id/download
+            # GET /api/jobs/:id/download (supports HTTP Range + optional HMAC-signed direct transfer)
             if len(parts) == 4 and parts[0] == 'api' and parts[1] == 'jobs' and parts[3] == 'download':
-                if not self._check_server_auth():
-                    return
                 job_id = parts[2]
+                qs = parse_qs(parsed.query)
+                if not self._check_server_auth(allow_direct_action='download', job_id=job_id, kind='output', qs=qs):
+                    return
                 row, code, err = app.store.authorize(job_id, self._job_token())
                 if err or not row:
                     self._send_json(code, {'error': err or 'No autorizado.'})
@@ -332,19 +392,51 @@ def make_handler(app: StudioWorkerApp):
                     return
                 size = out_path.stat().st_size
                 filename = f'dillingher-studio-{job_id[:8]}.mp4'
-                self.send_response(HTTPStatus.OK)
+                range_header = self.headers.get('Range', '').strip()
+                start = 0
+                end = size - 1
+                partial = False
+                if range_header and size > 0:
+                    m = RANGE_RE.match(range_header)
+                    if m:
+                        s_raw, e_raw = m.group(1), m.group(2)
+                        if s_raw and e_raw:
+                            start, end = int(s_raw), min(size - 1, int(e_raw))
+                        elif s_raw:
+                            start, end = int(s_raw), size - 1
+                        elif e_raw:
+                            suffix = int(e_raw)
+                            start, end = max(0, size - suffix), size - 1
+                        if start > end or start >= size:
+                            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                            self._send_cors_headers()
+                            self.send_header('Content-Range', f'bytes */{size}')
+                            self.send_header('Content-Length', '0')
+                            self.end_headers()
+                            return
+                        partial = True
+
+                to_send = (end - start + 1) if size > 0 else 0
+                self.send_response(HTTPStatus.PARTIAL_CONTENT if partial else HTTPStatus.OK)
+                self._send_cors_headers()
                 self.send_header('Content-Type', 'video/mp4')
-                self.send_header('Content-Length', str(size))
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Content-Length', str(to_send))
+                if partial:
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
                 self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
                 self.send_header('Cache-Control', 'no-store, private')
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.end_headers()
                 with out_path.open('rb') as handle:
-                    while True:
-                        chunk = handle.read(CHUNK_SIZE)
+                    handle.seek(start)
+                    remaining = to_send
+                    while remaining > 0:
+                        chunk = handle.read(min(CHUNK_SIZE, remaining))
                         if not chunk:
                             break
                         self.wfile.write(chunk)
+                        remaining -= len(chunk)
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {'error': 'Ruta no encontrada.'})
@@ -496,10 +588,14 @@ def make_handler(app: StudioWorkerApp):
             parts = [p for p in path.split('/') if p]
 
             # PUT /api/jobs/:id/upload?kind=photo|video|audio
+            # Supports both single atomic upload and authenticated 3.5 MB chunked upload
+            # (X-Upload-Id / X-Chunk-Index / X-Total-Chunks / X-Chunk-Sha256), plus optional HMAC direct URL.
             if len(parts) == 4 and parts[0] == 'api' and parts[1] == 'jobs' and parts[3] == 'upload':
-                if not self._check_server_auth():
-                    return
                 job_id = parts[2]
+                qs = parse_qs(parsed.query)
+                kind = (qs.get('kind') or [''])[0]
+                if not self._check_server_auth(allow_direct_action='upload', job_id=job_id, kind=kind, qs=qs):
+                    return
                 if not is_valid_job_id(job_id):
                     self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'ID de trabajo inválido.'})
                     return
@@ -511,8 +607,6 @@ def make_handler(app: StudioWorkerApp):
                     self._send_json(HTTPStatus.CONFLICT, {'error': 'El trabajo ya no acepta cargas.'})
                     return
 
-                qs = parse_qs(parsed.query)
-                kind = (qs.get('kind') or [''])[0]
                 if kind not in ALLOWED_EXTENSIONS:
                     self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Parámetro kind inválido (photo, video, audio).'})
                     return
@@ -535,9 +629,162 @@ def make_handler(app: StudioWorkerApp):
                     )
                     return
 
+                raw_upload_id = self.headers.get('X-Upload-Id')
+                raw_chunk_idx = self.headers.get('X-Chunk-Index')
+                raw_chunk_tot = self.headers.get('X-Total-Chunks')
+                raw_chunk_sha = self.headers.get('X-Chunk-Sha256')
+                expected_sha: Optional[str] = None
+                if raw_chunk_sha is not None:
+                    if not SHA256_HEX_RE.match(raw_chunk_sha.strip()):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Encabezado X-Chunk-Sha256 inválido.'})
+                        return
+                    expected_sha = raw_chunk_sha.strip().lower()
+
+                is_chunked = any(v is not None for v in (raw_upload_id, raw_chunk_idx, raw_chunk_tot))
                 dest = app.store.save_file_path(job_id, kind, ext)
+
+                if is_chunked:
+                    upload_id = (raw_upload_id or '').strip()
+                    if not UPLOAD_ID_RE.match(upload_id):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'X-Upload-Id inválido.'})
+                        return
+                    try:
+                        chunk_idx = int((raw_chunk_idx or '').strip())
+                        total_chunks = int((raw_chunk_tot or '').strip())
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'X-Chunk-Index / X-Total-Chunks inválidos.'})
+                        return
+                    if total_chunks < 1 or total_chunks > MAX_CHUNKS_PER_UPLOAD or not (0 <= chunk_idx < total_chunks):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'Índices de fragmento fuera de rango.'})
+                        return
+
+                    chunk_dir = dest.parent / f'.chunks_{kind}_{upload_id}'
+                    chunk_dir.mkdir(parents=True, exist_ok=True)
+                    os.chmod(chunk_dir, 0o700)
+                    part_path = chunk_dir / f'{chunk_idx:05d}.part'
+                    tmp_part = chunk_dir / f'.{chunk_idx:05d}.{secrets.token_hex(4)}.tmp'
+
+                    hasher = hashlib.sha256()
+                    header_buf = bytearray()
+                    written = 0
+                    remaining = content_len
+                    try:
+                        with tmp_part.open('wb') as handle:
+                            while remaining > 0:
+                                chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
+                                if not chunk:
+                                    break
+                                hasher.update(chunk)
+                                if len(header_buf) < 32:
+                                    header_buf.extend(chunk[: 32 - len(header_buf)])
+                                handle.write(chunk)
+                                written += len(chunk)
+                                remaining -= len(chunk)
+                        os.chmod(tmp_part, 0o600)
+                    except Exception as exc:
+                        tmp_part.unlink(missing_ok=True)
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': f'Error guardando fragmento: {exc}'})
+                        return
+
+                    if expected_sha and hasher.hexdigest() != expected_sha:
+                        tmp_part.unlink(missing_ok=True)
+                        self._send_json(
+                            HTTPStatus.UNPROCESSABLE_ENTITY,
+                            {
+                                'code': 'CHUNK_HASH_MISMATCH',
+                                'error': f'Integridad SHA-256 fallida en fragmento {chunk_idx + 1}/{total_chunks}.',
+                            },
+                        )
+                        return
+
+                    if chunk_idx == 0:
+                        magic0 = validate_magic_bytes(kind, bytes(header_buf))
+                        if not magic0.valid:
+                            tmp_part.unlink(missing_ok=True)
+                            shutil.rmtree(chunk_dir, ignore_errors=True)
+                            self._send_json(
+                                HTTPStatus.UNPROCESSABLE_ENTITY,
+                                {'code': 'INVALID_MAGIC_BYTES', 'error': magic0.reason or 'Firma binaria inválida.'},
+                            )
+                            return
+
+                    os.replace(tmp_part, part_path)
+
+                    # Reassemble atomically once all chunks have arrived
+                    expected_parts = [chunk_dir / f'{i:05d}.part' for i in range(total_chunks)]
+                    if not all(p.is_file() for p in expected_parts):
+                        self._send_json(
+                            HTTPStatus.OK,
+                            {
+                                'uploaded': False,
+                                'partial': True,
+                                'kind': kind,
+                                'chunkIndex': chunk_idx,
+                                'totalChunks': total_chunks,
+                                'chunkBytes': written,
+                            },
+                        )
+                        return
+
+                    total_size = sum(p.stat().st_size for p in expected_parts)
+                    if total_size > max_b:
+                        shutil.rmtree(chunk_dir, ignore_errors=True)
+                        self._send_json(
+                            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            {'error': f'Archivo ensamblado excede el límite ({max_b // (1024 * 1024)} MB).'},
+                        )
+                        return
+
+                    tmp_dest = dest.parent / f'.{dest.name}.{secrets.token_hex(6)}.part'
+                    try:
+                        with tmp_dest.open('wb') as out_handle:
+                            for p in expected_parts:
+                                with p.open('rb') as in_handle:
+                                    shutil.copyfileobj(in_handle, out_handle, CHUNK_SIZE)
+                        os.chmod(tmp_dest, 0o600)
+                    except Exception as exc:
+                        tmp_dest.unlink(missing_ok=True)
+                        shutil.rmtree(chunk_dir, ignore_errors=True)
+                        self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': f'Error ensamblando archivo: {exc}'})
+                        return
+                    finally:
+                        shutil.rmtree(chunk_dir, ignore_errors=True)
+
+                    magic_full = validate_file_on_disk(kind, tmp_dest)
+                    if not magic_full.valid:
+                        tmp_dest.unlink(missing_ok=True)
+                        self._send_json(
+                            HTTPStatus.UNPROCESSABLE_ENTITY,
+                            {'code': 'INVALID_MAGIC_BYTES', 'error': magic_full.reason or 'Firma binaria inválida.'},
+                        )
+                        return
+
+                    os.replace(tmp_dest, dest)
+                    os.chmod(dest, 0o600)
+                    app.store.record_uploaded_file(
+                        job_id,
+                        kind,
+                        dest,
+                        f'Archivo recibido en {total_chunks} fragmentos ({kind}): {clean_name} '
+                        f'[{magic_full.detected_format}, {total_size / (1024 * 1024):.2f} MB].',
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            'uploaded': True,
+                            'partial': False,
+                            'kind': kind,
+                            'bytes': total_size,
+                            'chunks': total_chunks,
+                            'detectedFormat': magic_full.detected_format,
+                        },
+                    )
+                    return
+
+                # Single-request atomic upload
                 tmp_dest = dest.parent / f'.{dest.name}.{secrets.token_hex(6)}.part'
                 remaining = content_len
+                hasher = hashlib.sha256()
                 header_buf = bytearray()
                 written = 0
                 try:
@@ -546,6 +793,7 @@ def make_handler(app: StudioWorkerApp):
                             chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
                             if not chunk:
                                 break
+                            hasher.update(chunk)
                             if len(header_buf) < 32:
                                 need = 32 - len(header_buf)
                                 header_buf.extend(chunk[:need])
@@ -556,6 +804,14 @@ def make_handler(app: StudioWorkerApp):
                 except Exception as exc:
                     tmp_dest.unlink(missing_ok=True)
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': f'Error guardando archivo: {exc}'})
+                    return
+
+                if expected_sha and hasher.hexdigest() != expected_sha:
+                    tmp_dest.unlink(missing_ok=True)
+                    self._send_json(
+                        HTTPStatus.UNPROCESSABLE_ENTITY,
+                        {'code': 'CHUNK_HASH_MISMATCH', 'error': 'Integridad SHA-256 fallida.'},
+                    )
                     return
 
                 magic = validate_magic_bytes(kind, bytes(header_buf))
@@ -625,13 +881,20 @@ def main() -> int:
     parser.add_argument('--port', type=int, default=int(os.environ.get('STUDIO_WORKER_PORT', '8787')))
     parser.add_argument('--data-dir', default=str(DEFAULT_DATA_DIR))
     parser.add_argument('--ttl-minutes', type=int, default=DEFAULT_TTL_MINUTES)
+    parser.add_argument(
+        '--cors-origin',
+        default=os.environ.get('STUDIO_CORS_ORIGIN', ''),
+        help='Orígenes HTTPS permitidos (separados por coma) para transferencias directas firmadas.',
+    )
     args = parser.parse_args()
 
+    cors_list = [o.strip() for o in args.cors_origin.split(',') if o.strip()]
     app = StudioWorkerApp(
         data_dir=Path(args.data_dir),
         ttl_minutes=args.ttl_minutes,
         server_token=os.environ.get('STUDIO_WORKER_TOKEN'),
         access_pin=os.environ.get('STUDIO_ACCESS_PIN'),
+        cors_origins=cors_list,
     )
     app.start()
 

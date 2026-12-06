@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { getServerConfig } from '../../_lib/config';
+import { getServerConfig, isPullQueueMode } from '../../_lib/config';
+import { startQueueJob } from '../../_lib/queueBackend';
 import { extractJobToken, isValidJobId, setNoStoreHeaders } from '../../_lib/security';
 import { startSupabaseJob } from '../../_lib/supabaseBackend';
 import { fetchWorker, workerHeaders } from '../../_lib/workerProxy';
@@ -23,7 +24,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   const config = getServerConfig();
   if (config.mode === 'unconfigured') {
-    return res.status(503).json({ error: 'Motor de procesamiento no configurado.' });
+    return res.status(503).json({ code: 'ENGINE_NOT_CONFIGURED', error: 'Motor de procesamiento no configurado.' });
+  }
+
+  if (isPullQueueMode(config.mode)) {
+    const result = await startQueueJob(config, jobId, token);
+    if (!result.ok) {
+      return res.status(result.status).json({ status: 'error', error: result.error });
+    }
+    return res.status(200).json(result.job);
   }
 
   if (config.mode === 'supabase') {

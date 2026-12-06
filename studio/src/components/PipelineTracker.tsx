@@ -183,7 +183,7 @@ export function PipelineTracker({
                 ? 'Cola privada activa, pero hay 0 workers de FaceFusion conectados. Al generar, el trabajo quedará realmente "En cola" hasta iniciar tu worker gratuito.'
                 : health.engineStatus === 'offline'
                   ? 'El worker externo configurado en STUDIO_WORKER_URL no responde actualmente.'
-                  : 'Vista desplegada en Vercel (USD 0). Conectá un worker externo gratuito de FaceFusion (Colab T4 / Kaggle / local) o Supabase privado para ejecutar inferencia real.'}
+                  : 'Vista desplegada en Vercel (USD 0). Conectá Vercel Blob Private o Upstash+B2 y un worker FaceFusion (Kaggle T4 x2 o PC local) para ejecutar inferencia real.'}
             </p>
           </div>
           <button

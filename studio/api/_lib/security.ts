@@ -271,3 +271,82 @@ export async function readRawBody(req: VercelRequest, maxBytes: number): Promise
   }
   return Buffer.concat(chunks);
 }
+
+export function sha256HexBuffer(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function verifyWorkerBearer(req: VercelRequest, config: ServerConfig): boolean {
+  if (!config.workerToken) return false;
+  const auth = req.headers.authorization;
+  if (typeof auth !== 'string' || !auth.startsWith('Bearer ')) return false;
+  const candidate = auth.slice(7).trim();
+  if (candidate.length < 16) return false;
+  return safeEqual(candidate, config.workerToken);
+}
+
+export function createWorkerDirectSignature(
+  workerToken: string,
+  action: 'upload' | 'download',
+  jobId: string,
+  kind: string,
+  expiresEpochSec: number,
+): string {
+  const msg = `${action}:${jobId}:${kind}:${expiresEpochSec}`;
+  return crypto.createHmac('sha256', workerToken).update(msg, 'utf8').digest('base64url');
+}
+
+export interface ChunkMeta {
+  isChunked: boolean;
+  uploadId: string;
+  chunkIndex: number;
+  totalChunks: number;
+  chunkSha256: string | null;
+}
+
+const UPLOAD_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+export function parseChunkHeaders(
+  req: VercelRequest,
+): { ok: true; value: ChunkMeta } | { ok: false; error: string } {
+  const rawIndex = req.headers['x-chunk-index'];
+  const rawTotal = req.headers['x-total-chunks'];
+  const rawUploadId = req.headers['x-upload-id'];
+  const rawSha = req.headers['x-chunk-sha256'];
+
+  if (rawIndex === undefined && rawTotal === undefined && rawUploadId === undefined) {
+    const sha = typeof rawSha === 'string' && SHA256_HEX_RE.test(rawSha.trim()) ? rawSha.trim().toLowerCase() : null;
+    return {
+      ok: true,
+      value: { isChunked: false, uploadId: '', chunkIndex: 0, totalChunks: 1, chunkSha256: sha },
+    };
+  }
+
+  const chunkIndex = Number.parseInt(String(rawIndex ?? ''), 10);
+  const totalChunks = Number.parseInt(String(rawTotal ?? ''), 10);
+  const uploadId = typeof rawUploadId === 'string' ? rawUploadId.trim() : '';
+
+  if (!UPLOAD_ID_RE.test(uploadId)) {
+    return { ok: false, error: 'Encabezado X-Upload-Id inválido.' };
+  }
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 128) {
+    return { ok: false, error: 'Encabezado X-Total-Chunks inválido (1..128).' };
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) {
+    return { ok: false, error: 'Encabezado X-Chunk-Index fuera de rango.' };
+  }
+  let chunkSha256: string | null = null;
+  if (rawSha !== undefined) {
+    if (typeof rawSha !== 'string' || !SHA256_HEX_RE.test(rawSha.trim())) {
+      return { ok: false, error: 'Encabezado X-Chunk-Sha256 inválido.' };
+    }
+    chunkSha256 = rawSha.trim().toLowerCase();
+  }
+
+  return {
+    ok: true,
+    value: { isChunked: true, uploadId, chunkIndex, totalChunks, chunkSha256 },
+  };
+}
+

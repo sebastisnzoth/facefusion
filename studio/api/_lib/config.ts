@@ -1,4 +1,10 @@
-export type BackendMode = 'worker_http' | 'supabase' | 'unconfigured';
+export type BackendMode =
+  | 'upstash_s3'
+  | 'upstash_blob'
+  | 'vercel_blob'
+  | 'supabase'
+  | 'worker_http'
+  | 'unconfigured';
 
 export type JobStatus =
   | 'archivo_recibido'
@@ -48,20 +54,37 @@ export const RESOLUTION_DIMENSIONS: Record<AspectRatio, Record<Resolution, { wid
   },
 };
 
+export const CHUNK_SIZE_BYTES = 3_500_000; // 3.5 MB — safely under Vercel Hobby 4.5 MB body cap
+
 export const MAX_BYTES = {
   photo: 15 * 1024 * 1024,
   video: 50 * 1024 * 1024,
   audio: 50 * 1024 * 1024,
   vercelProxyLimit: 4.2 * 1024 * 1024,
+  chunkMaxBytes: 3.8 * 1024 * 1024,
 } as const;
+
+export interface S3Config {
+  endpoint: string;
+  region: string;
+  bucket: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+  forcePathStyle: boolean;
+}
 
 export interface ServerConfig {
   mode: BackendMode;
   workerUrl: string | null;
+  workerPublicUrl: string | null;
   workerToken: string | null;
   supabaseUrl: string | null;
   supabaseServiceKey: string | null;
   supabaseBucket: string;
+  upstashUrl: string | null;
+  upstashToken: string | null;
+  blobToken: string | null;
+  s3: S3Config | null;
   ttlMinutes: number;
   cronSecret: string | null;
   accessPin: string | null;
@@ -70,16 +93,54 @@ export interface ServerConfig {
 
 export function getServerConfig(): ServerConfig {
   const workerUrl = normalizeUrl(process.env.STUDIO_WORKER_URL);
+  const workerPublicUrl = normalizeUrl(process.env.STUDIO_WORKER_PUBLIC_URL);
   const workerToken = trimOrNull(process.env.STUDIO_WORKER_TOKEN);
+
   const supabaseUrl = normalizeUrl(process.env.SUPABASE_URL);
   const supabaseServiceKey = trimOrNull(process.env.SUPABASE_SERVICE_ROLE_KEY);
   const supabaseBucket = trimOrNull(process.env.SUPABASE_STORAGE_BUCKET) || 'studio-temp';
+
+  const upstashUrl = normalizeUrl(
+    process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL,
+  );
+  const upstashToken = trimOrNull(
+    process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN,
+  );
+
+  const blobToken = trimOrNull(process.env.BLOB_READ_WRITE_TOKEN);
+
+  const s3Endpoint = normalizeUrl(process.env.S3_ENDPOINT);
+  const s3Bucket = trimOrNull(process.env.S3_BUCKET);
+  const s3AccessKeyId = trimOrNull(process.env.S3_ACCESS_KEY_ID);
+  const s3SecretAccessKey = trimOrNull(process.env.S3_SECRET_ACCESS_KEY);
+  const s3Region = trimOrNull(process.env.S3_REGION) || 'us-west-004';
+  const s3ForcePathStyle = (process.env.S3_FORCE_PATH_STYLE ?? 'true').toLowerCase() !== 'false';
+
+  const s3: S3Config | null =
+    s3Endpoint && s3Bucket && s3AccessKeyId && s3SecretAccessKey
+      ? {
+          endpoint: s3Endpoint,
+          region: s3Region,
+          bucket: s3Bucket,
+          accessKeyId: s3AccessKeyId,
+          secretAccessKey: s3SecretAccessKey,
+          forcePathStyle: s3ForcePathStyle,
+        }
+      : null;
+
+  const hasUpstash = Boolean(upstashUrl && upstashToken);
 
   const rawTtl = Number.parseInt(process.env.STUDIO_FILE_TTL_MINUTES || '30', 10);
   const ttlMinutes = Number.isFinite(rawTtl) ? Math.min(Math.max(rawTtl, 5), 180) : 30;
 
   let mode: BackendMode = 'unconfigured';
-  if (supabaseUrl && supabaseServiceKey) {
+  if (hasUpstash && s3) {
+    mode = 'upstash_s3';
+  } else if (hasUpstash && blobToken) {
+    mode = 'upstash_blob';
+  } else if (blobToken) {
+    mode = 'vercel_blob';
+  } else if (supabaseUrl && supabaseServiceKey) {
     mode = 'supabase';
   } else if (workerUrl) {
     mode = 'worker_http';
@@ -88,15 +149,24 @@ export function getServerConfig(): ServerConfig {
   return {
     mode,
     workerUrl,
+    workerPublicUrl,
     workerToken,
     supabaseUrl,
     supabaseServiceKey,
     supabaseBucket,
+    upstashUrl,
+    upstashToken,
+    blobToken,
+    s3,
     ttlMinutes,
     cronSecret: trimOrNull(process.env.CRON_SECRET),
     accessPin: trimOrNull(process.env.STUDIO_ACCESS_PIN),
     vercelEnv: process.env.VERCEL_ENV || process.env.NODE_ENV || 'development',
   };
+}
+
+export function isPullQueueMode(mode: BackendMode): mode is 'upstash_s3' | 'upstash_blob' | 'vercel_blob' {
+  return mode === 'upstash_s3' || mode === 'upstash_blob' || mode === 'vercel_blob';
 }
 
 function trimOrNull(value: string | undefined): string | null {

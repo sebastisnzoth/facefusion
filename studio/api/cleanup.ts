@@ -1,5 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { getServerConfig } from './_lib/config';
+import { getServerConfig, isPullQueueMode } from './_lib/config';
+import { cleanupExpiredQueueJobs } from './_lib/queueBackend';
 import { safeEqual, setNoStoreHeaders } from './_lib/security';
 import { cleanupExpiredSupabaseJobs } from './_lib/supabaseBackend';
 import { fetchWorker, workerHeaders } from './_lib/workerProxy';
@@ -17,6 +18,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const expected = `Bearer ${config.cronSecret}`;
     if (typeof auth !== 'string' || !safeEqual(auth, expected)) {
       return res.status(401).json({ error: 'Autorización inválida para limpieza programada.' });
+    }
+  }
+
+  if (isPullQueueMode(config.mode)) {
+    try {
+      const stats = await cleanupExpiredQueueJobs(config);
+      return res.status(200).json({
+        ok: true,
+        mode: config.mode,
+        timestamp: new Date().toISOString(),
+        ...stats,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Error en limpieza programada.';
+      return res.status(500).json({ ok: false, error: message });
     }
   }
 
