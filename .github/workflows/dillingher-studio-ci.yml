@@ -21,6 +21,10 @@ on:
         description: 'Ejecutar pruebas reales FaceFusion 480p Ghost 2 + EDTalk (3s + 10s + E2E browser MP4)'
         type: boolean
         default: true
+      skip_batch_acceptance:
+        description: 'Omitir 3s/10s batch y ejecutar solo Playwright live UI E2E MP4 download'
+        type: boolean
+        default: false
       live_vercel_url:
         description: 'URL HTTPS de Vercel para verificar con Playwright (opcional)'
         type: string
@@ -289,6 +293,7 @@ jobs:
       - name: Install FaceFusion 3.9.2 CPU runtime (untouched install.py)
         run: python install.py default --skip-conda
       - name: Run 11-point real acceptance — 3-second clip (480p, ghost_2_256 + edtalk_256)
+        if: ${{ !inputs.skip_batch_acceptance }}
         run: |
           python worker/acceptance_test.py \
             --out-dir /tmp/dillingher-acceptance/3s \
@@ -297,6 +302,7 @@ jobs:
             --aspect-ratio 16:9 \
             --timeout-seconds 1200
       - name: Run 11-point real acceptance — 10-second FULL video (>5MB chunked SHA-256 upload, 480p, ghost_2_256 + edtalk_256)
+        if: ${{ !inputs.skip_batch_acceptance }}
         run: |
           python worker/acceptance_test.py \
             --out-dir /tmp/dillingher-acceptance/10s \
@@ -411,28 +417,34 @@ jobs:
             await page.setInputFiles('[data-testid="input-photo"]', '/tmp/dillingher-acceptance/e2e/source.jpg');
             await page.setInputFiles('[data-testid="input-video"]', '/tmp/dillingher-acceptance/e2e/target_3s_over5mb.mp4');
             await page.setInputFiles('[data-testid="input-audio"]', '/tmp/dillingher-acceptance/e2e/source.mp3');
-            await page.waitForTimeout(1000);
+            await page.waitForTimeout(2500);
             await page.locator('input[type="checkbox"]').first().check();
+            await page.waitForTimeout(500);
+            const isDisabled = await page.locator('[data-testid="btn-generate"]').isDisabled();
+            if (isDisabled) {
+              const diag = await page.evaluate(() => document.body.innerText.slice(0, 2000).replace(/\s+/g, ' '));
+              throw new Error(`btn-generate disabled after file upload! page=${diag.slice(0, 700)}`);
+            }
             await page.locator('[data-testid="btn-generate"]').click();
 
-            // Wait for real FaceFusion completion (up to 8 min on CPU)
+            // Wait for real FaceFusion completion (up to 10 min on CPU incl. model download)
             await page.waitForFunction(() => {
               const el = document.querySelector('[data-testid="pipeline-status-badge"]');
               const t = el ? el.textContent.trim() : '';
               return t.includes('Completado') || t.includes('Error');
-            }, { timeout: 480000, polling: 2000 });
+            }, { timeout: 600000, polling: 2000 });
 
             const finalBadge = (await page.locator('[data-testid="pipeline-status-badge"]').innerText()).trim();
             await page.screenshot({ path: '/tmp/dillingher-acceptance/e2e/browser-completed.png', fullPage: true });
             if (!finalBadge.includes('Completado')) {
-              const bodySnippet = await page.evaluate(() => document.body.innerText.slice(-800));
+              const bodySnippet = await page.evaluate(() => document.body.innerText.slice(-800).replace(/\s+/g, ' '));
               throw new Error(`UI no llegó a Completado: ${finalBadge} | ${bodySnippet}`);
             }
 
             // Click real Descargar MP4 button and verify downloaded file
             const [download] = await Promise.all([
               page.waitForEvent('download', { timeout: 60000 }),
-              page.getByRole('button', { name: /Descargar MP4/i }).first().click(),
+              page.locator('[data-testid="btn-download"]').click(),
             ]);
             const savedPath = '/tmp/dillingher-acceptance/e2e/browser-downloaded.mp4';
             await download.saveAs(savedPath);
@@ -458,7 +470,12 @@ jobs:
             if (stat.size < 10000) throw new Error(`Downloaded MP4 too small: ${stat.size}`);
             await browser.close();
             server.close();
-          })();
+          })().catch((err) => {
+            const msg = String(err && err.message ? err.message : err).replace(/\r?\n/g, ' ').slice(0, 900);
+            console.log(`::error title=Playwright E2E Failure::${msg}`);
+            console.error(err);
+            process.exit(1);
+          });
           EOF
       - name: Write combined 3s & 10s acceptance summary
         if: always()
