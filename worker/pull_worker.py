@@ -302,7 +302,10 @@ def process_claimed_job(
             spec = inputs.get(kind)
             if not spec:
                 continue
-            ext = Path(str(spec.get('pathname') or f'{kind}.bin')).suffix or f'.{kind}'
+            filename = str(spec.get('filename') or spec.get('pathname') or '')
+            ext = Path(filename).suffix.lower()
+            if ext not in {'photo': {'.jpg', '.jpeg', '.png', '.webp'}, 'video': {'.mp4'}, 'audio': {'.mp3', '.wav'}}[kind]:
+                ext = {'photo': '.jpg', 'video': '.mp4', 'audio': '.mp3'}[kind]
             target = work_dir / f'input_{kind}{ext}'
             nbytes = client.download_input(spec, target)
             check = validate_file_on_disk(kind, target)
