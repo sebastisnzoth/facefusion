@@ -432,7 +432,7 @@ jobs:
               const el = document.querySelector('[data-testid="pipeline-status-badge"]');
               const t = el ? el.textContent.trim() : '';
               return t.includes('Completado') || t.includes('Error');
-            }, { timeout: 600000, polling: 2000 });
+            }, null, { timeout: 600000, polling: 2000 });
 
             const finalBadge = (await page.locator('[data-testid="pipeline-status-badge"]').innerText()).trim();
             await page.screenshot({ path: '/tmp/dillingher-acceptance/e2e/browser-completed.png', fullPage: true });
