@@ -68,7 +68,7 @@ def detect_execution_provider(preferred: str = DEFAULT_EXECUTION_PROVIDER) -> st
         return preferred
     try:
         import onnxruntime as ort  # type: ignore[import-not-found]
-        providers = set(ort.get_available_execution_providers())
+        providers = set(ort.get_available_providers())
         if 'CUDAExecutionProvider' in providers:
             return 'cuda'
         if 'CoreMLExecutionProvider' in providers:
@@ -145,6 +145,9 @@ def build_face_swapper_command(
         '--face-mask-types', 'box', 'region',
         '--face-mask-blur', '0.3',
         '--execution-providers', execution_provider,
+        '--execution-device-ids', '0',
+        '--execution-thread-count', '1',
+        '--video-memory-strategy', 'strict',
         '--download-providers', *download_providers,
         '--output-video-encoder', 'libx264',
         '--output-video-preset', 'veryfast',
@@ -183,6 +186,9 @@ def build_lip_syncer_command(
         '--face-mask-types', 'box',
         '--face-mask-blur', '0.3',
         '--execution-providers', execution_provider,
+        '--execution-device-ids', '0',
+        '--execution-thread-count', '1',
+        '--video-memory-strategy', 'strict',
         '--download-providers', *download_providers,
         '--output-video-encoder', 'libx264',
         '--output-video-preset', 'veryfast',
@@ -252,6 +258,7 @@ def _run_facefusion_step(
     for line in _iter_terminal_lines(proc.stdout):
         if not line:
             continue
+        print(f'[FaceFusion:{label}] {line}', file=sys.stderr, flush=True)
         tail_lines.append(line)
         if len(tail_lines) > 40:
             tail_lines.pop(0)
@@ -276,6 +283,7 @@ def _run_facefusion_step(
                 on_progress(stage, pct_start, f'{label}: ejecutando filtro de seguridad FaceFusion (content_analyser).', None, None, 'info')
 
     returncode = proc.wait()
+    print(f'[FaceFusion:{label}] exit={returncode}', file=sys.stderr, flush=True)
     if returncode == 3:
         raise RuntimeError(
             'El control de seguridad de FaceFusion (content_analyser) bloqueó el archivo. No se desactivan controles de seguridad.'
