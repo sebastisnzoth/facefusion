@@ -168,6 +168,33 @@ jobs:
 
             const browser = await chromium.launch();
             if (liveUrl) {
+              // Probe live Vercel API endpoints & security headers over HTTPS
+              const hResp = await fetch(`${liveUrl}/api/health`);
+              const hJson = await hResp.json().catch(() => null);
+              const cResp = await fetch(`${liveUrl}/api/cleanup`);
+              const jResp = await fetch(`${liveUrl}/api/jobs`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  enableFaceSwap: true, faceSwapperModel: 'ghost_2_256', faceSwapperWeight: 0.75,
+                  enableLipSync: true, lipSyncerModel: 'edtalk_256', lipSyncerWeight: 0.70,
+                  resolution: '480p', aspectRatio: '16:9', framingMode: 'cover',
+                  testClipSeconds: 2, authorizedConsent: true,
+                }),
+              });
+              const jJson = await jResp.json().catch(() => null);
+              summary.liveApiChecks = {
+                healthStatus: hResp.status,
+                healthCacheControl: hResp.headers.get('cache-control'),
+                healthHsts: Boolean(hResp.headers.get('strict-transport-security')),
+                healthNosniff: hResp.headers.get('x-content-type-options'),
+                healthMode: hJson && hJson.mode,
+                simulatedStatesDisabled: hJson && hJson.safetyControls && hJson.safetyControls.simulatedStatesDisabled,
+                cleanupUnauthStatus: cResp.status,
+                jobsPostUnconfiguredStatus: jResp.status,
+                jobsPostCode: jJson && jJson.code,
+              };
+
               const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
               const page = await ctx.newPage();
               const resp = await page.goto(liveUrl, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => null);
@@ -236,6 +263,7 @@ jobs:
             server.close();
             fs.writeFileSync('/tmp/ui-screenshots/ui-summary.json', JSON.stringify(summary, null, 2));
             console.log(JSON.stringify(summary, null, 2));
+            console.log(`::notice title=UI Verification Summary::${JSON.stringify(summary)}`);
             if (consoleErrors.length > 0) process.exit(1);
           })();
           EOF
@@ -306,6 +334,15 @@ jobs:
           if summary_file:
               pathlib.Path(summary_file).write_text(text, encoding='utf-8')
           print(text)
+          compact = json.dumps({
+              'allPassed': r.get('allPassed'),
+              'fatalError': r.get('fatalError'),
+              'observedStates': r.get('observedStates'),
+              'outputVideo': r.get('outputVideo'),
+              'outputVideoVertical': r.get('outputVideoVertical'),
+              'tests': [{'id': t['id'], 'passed': t['passed'], 'name': t['name'], 'detail': str(t['detail'])[:140]} for t in r.get('tests', [])],
+          }, ensure_ascii=False)
+          print(f'::notice title=Acceptance Report Summary::{compact}')
           EOF
       - name: Upload synthetic acceptance MP4 & JSON report (public fixtures only)
         if: always()

@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import queue
+import secrets
 import signal
 import socket
 import sys
@@ -535,11 +536,12 @@ def make_handler(app: StudioWorkerApp):
                     return
 
                 dest = app.store.save_file_path(job_id, kind, ext)
+                tmp_dest = dest.parent / f'.{dest.name}.{secrets.token_hex(6)}.part'
                 remaining = content_len
                 header_buf = bytearray()
                 written = 0
                 try:
-                    with dest.open('wb') as handle:
+                    with tmp_dest.open('wb') as handle:
                         while remaining > 0:
                             chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
                             if not chunk:
@@ -550,21 +552,23 @@ def make_handler(app: StudioWorkerApp):
                             handle.write(chunk)
                             written += len(chunk)
                             remaining -= len(chunk)
-                    os.chmod(dest, 0o600)
+                    os.chmod(tmp_dest, 0o600)
                 except Exception as exc:
-                    if dest.exists():
-                        dest.unlink(missing_ok=True)
+                    tmp_dest.unlink(missing_ok=True)
                     self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {'error': f'Error guardando archivo: {exc}'})
                     return
 
                 magic = validate_magic_bytes(kind, bytes(header_buf))
                 if not magic.valid:
-                    dest.unlink(missing_ok=True)
+                    tmp_dest.unlink(missing_ok=True)
                     self._send_json(
                         HTTPStatus.UNPROCESSABLE_ENTITY,
                         {'code': 'INVALID_MAGIC_BYTES', 'error': magic.reason or 'Firma binaria inválida.'},
                     )
                     return
+
+                os.replace(tmp_dest, dest)
+                os.chmod(dest, 0o600)
 
                 app.store.record_uploaded_file(
                     job_id,

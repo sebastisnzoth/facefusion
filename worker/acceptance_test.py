@@ -330,6 +330,13 @@ def main() -> int:
         print(f'\nReporte guardado en: {report_path}', flush=True)
         print(f'Estados reales observados: {" -> ".join(observed)}', flush=True)
         return 0 if report['allPassed'] else 1
+    except Exception as exc:
+        report['fatalError'] = f'{type(exc).__name__}: {exc}'
+        report['allPassed'] = False
+        report_path = out_dir / 'acceptance-report.json'
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
+        print(f'::error title=Acceptance Fatal Error::{type(exc).__name__}: {exc}', flush=True)
+        raise
     finally:
         app.stop()
         httpd.shutdown()

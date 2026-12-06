@@ -272,6 +272,17 @@ class StoreAndHttpSecurityTests(unittest.TestCase):
         photo_file = job_dir / 'source_photo.jpg'
         self.assertEqual(stat.S_IMODE(os.stat(photo_file).st_mode), 0o600)
 
+        # Regression: a rejected spoofed re-upload must NOT overwrite or delete the valid photo
+        code, _, _ = self._req(
+            'PUT',
+            f'/api/jobs/{job_id}/upload?kind=photo',
+            b'not-a-valid-image-payload',
+            {'X-Job-Token': job_token, 'X-File-Name': 'evil.jpg', 'Content-Length': '25'},
+        )
+        self.assertEqual(code, 422)
+        self.assertTrue(photo_file.is_file())
+        self.assertEqual(photo_file.read_bytes(), SAMPLE_JPEG)
+
         # 7. Start job -> validando_archivos -> en_cola
         code, _, st_raw = self._req('POST', f'/api/jobs/{job_id}/start', b'{}', {'X-Job-Token': job_token})
         self.assertEqual(code, 200)
