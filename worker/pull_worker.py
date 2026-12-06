@@ -119,8 +119,8 @@ class StudioPullClient:
                 'gpuName': gpu_name,
                 'provider': detect_provider_label(),
                 'status': status,
-                'facefusionAvailable': bool(runtime.get('ready')),
-                'ffmpegAvailable': bool(runtime.get('ffmpeg')),
+                'facefusionAvailable': bool(runtime.get('facefusionEntryExists') and runtime.get('pythonDepsReady') and runtime.get('contentAnalyserIntact')),
+                'ffmpegAvailable': bool(runtime.get('ffmpegAvailable')),
             },
         )
 
@@ -324,10 +324,12 @@ def process_claimed_job(
             status: str,
             progress: int,
             detail: str,
-            level: str = 'info',
             frame_cur: Optional[int] = None,
             frame_tot: Optional[int] = None,
+            level: str = 'info',
         ) -> None:
+            if status == 'completado':
+                status, progress = 'exportando_video', 95
             now = time.monotonic()
             # Emit immediately on stage transition, warn/error, or >= 1.5s interval to stay polite on free quotas
             if (
@@ -350,14 +352,12 @@ def process_claimed_job(
                 )
 
         result = run_studio_pipeline(
-            job_id=job_id,
-            work_dir=work_dir,
             photo_path=local_paths['photo'],
             video_path=local_paths['video'],
             audio_path=local_paths['audio'],
-            output_path=output_path,
+            output_mp4_path=output_path,
             config=cfg,
-            progress_cb=progress_cb,
+            on_progress=progress_cb,
         )
 
         # Immediately remove local source media before uploading final MP4
@@ -370,7 +370,7 @@ def process_claimed_job(
             job_id,
             'exportando_video',
             96,
-            f'Subiendo video MP4 final ({result["sizeBytes"] / (1024 * 1024):.2f} MB) a almacenamiento privado...',
+            f'Subiendo video MP4 final ({result.size_bytes / (1024 * 1024):.2f} MB) a almacenamiento privado...',
         )
         client.upload_output(job_id, output_spec, output_path)
 
@@ -378,7 +378,7 @@ def process_claimed_job(
             job_id,
             'completado',
             100,
-            f'Video MP4 listo ({result["sizeBytes"] / (1024 * 1024):.2f} MB, {result["durationSec"]:.2f}s). '
+            f'Video MP4 listo ({result.size_bytes / (1024 * 1024):.2f} MB, {result.duration_sec:.2f}s). '
             'Archivos de entrada privados eliminados.',
             output_ready=True,
             output_size_bytes=int(result['sizeBytes']),
@@ -386,7 +386,7 @@ def process_claimed_job(
             purge_inputs=True,
         )
         sys.stderr.write(
-            f'[pull-worker] [{job_id[:8]}] COMPLETADO: {result["sizeBytes"]} B, {result["durationSec"]:.2f}s\n'
+            f'[pull-worker] [{job_id[:8]}] COMPLETADO: {result.size_bytes} B, {result.duration_sec:.2f}s\n'
         )
         return True
     except Exception as exc:
@@ -457,8 +457,8 @@ def main() -> int:
     sys.stderr.write(
         f'[pull-worker] Iniciando worker_id={args.worker_id} api={args.api_url} '
         f'provider={runtime.get("executionProvider")} gpu={gpu_name or "none"} '
-        f'ff_ready={runtime.get("ready")} ffmpeg={runtime.get("ffmpeg")} '
-        f'content_analyser_crc={runtime.get("contentAnalyserCrc")}\n'
+        f'ff_ready={runtime.get("facefusionEntryExists") and runtime.get("pythonDepsReady") and runtime.get("contentAnalyserIntact")} ffmpeg={runtime.get("ffmpegAvailable")} '
+        f'content_analyser_crc={runtime.get("contentAnalyserHash")}\n'
     )
     if not runtime.get('contentAnalyserIntact', True):
         sys.stderr.write('[pull-worker] ABORTADO: content_analyser.py no coincide con el CRC oficial.\n')
