@@ -1,0 +1,22 @@
+name: Dillingher video studio
+on:
+  workflow_dispatch:
+  push:
+    branches: [dillingher/video-studio]
+    paths: ['.github/workflows/dillingher-video.yml']
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: python install.py default --skip-conda
+      - run: python facefusion.py headless-run --help
+      - run: ffmpeg -v error -f lavfi -i testsrc2=size=640x360:rate=24 -t 2 -c:v libx264 smoke.mp4
+      - run: ffprobe -v error -show_format smoke.mp4
