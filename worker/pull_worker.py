@@ -179,7 +179,9 @@ class StudioPullClient:
         url = str(descriptor['url'])
         if url.startswith('/'):
             url = f'{self.api_url}{url}'
-        headers = self._headers() if descriptor.get('auth') == 'worker_bearer' else {}
+        # Blob downloads use viaApi descriptors; send credentials only to our own artifact endpoint.
+        artifact_url = f'{self.api_url}/api/worker/artifact?'
+        headers = self._headers() if url.startswith(artifact_url) and (descriptor.get('viaApi') is True or descriptor.get('auth') == 'worker_bearer') else {}
         req = Request(url, headers=headers, method='GET')
         tmp = dest.parent / f'.{dest.name}.part'
         written = 0
