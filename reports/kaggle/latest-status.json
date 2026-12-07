@@ -1,9 +1,9 @@
 {
   "operation": "status",
   "branch": "arena/5f92beec-facefusion",
-  "startedAt": "2026-12-07T02:22:14Z",
-  "commit": "f72b710e3ff5afb298f3612fadfa6e3104175294",
-  "runUrl": "https://github.com/sebastisnzoth/facefusion/actions/runs/47735109394",
+  "startedAt": "2026-12-07T03:09:19Z",
+  "commit": "389b56a0aab3cc1f31750957853bca0ae2f81380",
+  "runUrl": "https://github.com/sebastisnzoth/facefusion/actions/runs/47740376268",
   "tokenPresent": true,
   "result": {
     "prep": {
@@ -18,12 +18,15 @@
       "exitCode": 0,
       "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-video has status \"KernelWorkerStatus.ERROR\""
     },
-    "prepFiles": [
-      "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})"
-    ],
-    "workerFiles": [
-      "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})"
-    ],
+    "gpuAcceptance": {
+      "kernel": "sebastianzoth/dillingher-gpu-aceptacion",
+      "state": "QUEUED",
+      "exitCode": 0,
+      "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-gpu-aceptacion has status \"KernelWorkerStatus.QUEUED\""
+    },
+    "prepFiles": [],
+    "workerFiles": [],
+    "gpuFiles": [],
     "modelDataset": {
       "slug": "sebastianzoth/dillingher-model-cache",
       "exists": false
@@ -31,9 +34,10 @@
     "conclusion": {
       "prep": "En ejecucion/cola real: QUEUED. No lanzar otra version.",
       "worker": "Ultima version fallo: consultar verify-worker / log de Kaggle.",
+      "gpu-acceptance": "En ejecucion/cola real: QUEUED. No lanzar otra version.",
       "models": "Dataset privado de modelos ausente: ejecutar validate-models tras COMPLETE."
     }
   },
   "outcome": "PASS",
-  "finishedAt": "2026-12-07T02:22:16Z"
+  "finishedAt": "2026-12-07T03:09:23Z"
 }
