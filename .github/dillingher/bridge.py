@@ -432,6 +432,74 @@ def op_collect_gpu_evidence(branch: str) -> dict:
     return result
 
 
+
+def _kaggle_token() -> str:
+    token = os.environ.get('KAGGLE_API_TOKEN', '').strip()
+    if token:
+        return token
+    path = Path.home() / '.kaggle' / 'access_token'
+    return path.read_text(encoding='utf-8').strip() if path.is_file() else ''
+
+
+def _kaggle_api(path: str) -> dict:
+    import urllib.error
+    import urllib.request
+
+    token = _kaggle_token()
+    if not token:
+        raise BridgeError('No hay token de Kaggle disponible para el diagnostico.')
+    req = urllib.request.Request(
+        f'https://www.kaggle.com/api/v1{path}',
+        headers={'Authorization': f'Bearer {token}', 'User-Agent': 'dillingher-bridge/1.0'},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            raw = resp.read().decode('utf-8')
+            return {'statusCode': resp.status, 'body': json.loads(raw) if raw else {}}
+    except urllib.error.HTTPError as exc:
+        return {'statusCode': exc.code, 'body': exc.read().decode('utf-8')[:600]}
+    except Exception as exc:  # noqa: BLE001 - report the real error
+        return {'statusCode': -1, 'body': f'{type(exc).__name__}: {exc}'}
+
+
+def op_diagnose(branch: str) -> dict:
+    """Explain the real queue situation: my kernels, their runs and their worker states."""
+    listing = _kaggle_api(f'/kernels/list?user={OWNER}&pageSize=50')
+    kernels = []
+    body = listing.get('body')
+    if isinstance(body, list):
+        for item in body:
+            kernels.append(
+                {
+                    'ref': item.get('ref'),
+                    'title': item.get('title'),
+                    'lastRunTime': item.get('lastRunTime'),
+                    'totalRunningTime': item.get('totalRunningTime'),
+                    'isPrivate': item.get('isPrivate'),
+                    'currentVersionId': item.get('currentVersionId'),
+                    'categoryIds': item.get('categoryIds'),
+                }
+            )
+    statuses = {}
+    for slug in (PREP_KERNEL, WORKER_KERNEL, GPU_KERNEL):
+        statuses[slug] = kernel_status(slug)
+    queued = [slug for slug, st in statuses.items() if st['state'] in RUNNING_STATES]
+    return {
+        'kernels': kernels,
+        'kernelCount': len(kernels),
+        'statuses': statuses,
+        'queuedOrRunning': queued,
+        'interpretation': (
+            'Hay versiones encoladas/en ejecucion: Kaggle no ha asignado maquina todavia. '
+            'No se generan versiones nuevas para no duplicar consumo.'
+            if queued
+            else 'Ninguna version en cola: la ultima ejecucion de cada kernel ya termino.'
+        ),
+        'apiStatus': listing.get('statusCode'),
+        'apiError': listing.get('body') if not isinstance(body, list) else None,
+    }
+
+
 OPERATIONS = {
     'status': op_status,
     'prepare-models': op_prepare_models,
@@ -441,6 +509,7 @@ OPERATIONS = {
     'verify-worker': op_verify_worker,
     'gpu-acceptance': op_gpu_acceptance,
     'collect-gpu-evidence': op_collect_gpu_evidence,
+    'diagnose': op_diagnose,
 }
 
 
