@@ -1,0 +1,39 @@
+{
+  "operation": "status",
+  "branch": "arena/5f92beec-facefusion",
+  "startedAt": "2026-12-07T02:22:14Z",
+  "commit": "f72b710e3ff5afb298f3612fadfa6e3104175294",
+  "runUrl": "https://github.com/sebastisnzoth/facefusion/actions/runs/47735109394",
+  "tokenPresent": true,
+  "result": {
+    "prep": {
+      "kernel": "sebastianzoth/dillingher-preparar-modelos",
+      "state": "QUEUED",
+      "exitCode": 0,
+      "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-preparar-modelos has status \"KernelWorkerStatus.QUEUED\""
+    },
+    "worker": {
+      "kernel": "sebastianzoth/dillingher-video",
+      "state": "ERROR",
+      "exitCode": 0,
+      "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-video has status \"KernelWorkerStatus.ERROR\""
+    },
+    "prepFiles": [
+      "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})"
+    ],
+    "workerFiles": [
+      "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})"
+    ],
+    "modelDataset": {
+      "slug": "sebastianzoth/dillingher-model-cache",
+      "exists": false
+    },
+    "conclusion": {
+      "prep": "En ejecucion/cola real: QUEUED. No lanzar otra version.",
+      "worker": "Ultima version fallo: consultar verify-worker / log de Kaggle.",
+      "models": "Dataset privado de modelos ausente: ejecutar validate-models tras COMPLETE."
+    }
+  },
+  "outcome": "PASS",
+  "finishedAt": "2026-12-07T02:22:16Z"
+}
