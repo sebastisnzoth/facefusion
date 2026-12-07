@@ -1,0 +1,88 @@
+# DILLINGHER — Backend privado alternativo (Upstash Redis + Backblaze B2), USD 0
+
+Vercel Blob está suspendido por cuota Hobby hasta 2027-01-05. Este documento deja listo el
+reemplazo que **no usa Vercel Blob**, no requiere tarjeta y conserva Vercel solo para el frontend
+y las funciones serverless.
+
+Modo resultante: **`upstash_s3`** (ya implementado en `studio/api/_lib/`):
+
+| Pieza | Servicio | Plan gratuito | Uso en el estudio |
+| --- | --- | --- | --- |
+| Cola FIFO atómica + índice de trabajos + latidos de workers | Upstash Redis (REST) | 10 000 comandos/día, 256 MB | `LPUSH`/`RPOP`, `SET`/`GET` por trabajo, `SMEMBERS` |
+| Almacenamiento privado de foto/video/audio/MP4 | Backblaze B2 (S3-compatible) | 10 GB, egreso 1 GB/día | PUT firmado (subida directa), GET firmado (descarga) |
+
+## 1. Variables de entorno (Vercel → Project → Settings → Environment Variables)
+
+Cargar solo en `production` **y** `preview` (nunca en el frontend):
+
+```ini
+# --- Upstash Redis (cola + estado) ---
+UPSTASH_REDIS_REST_URL=https://<region>.upstash.io
+UPSTASH_REDIS_REST_TOKEN=<token REST>
+# Alternativa si usás la integración KV de Vercel (se leen automáticamente):
+# KV_REST_API_URL / KV_REST_API_TOKEN
+
+# --- Backblaze B2 (S3 compatible) ---
+S3_ENDPOINT=https://s3.us-west-004.backblazeb2.com
+S3_REGION=us-west-004
+S3_BUCKET=<bucket-privado>
+S3_ACCESS_KEY_ID=<keyID>
+S3_SECRET_ACCESS_KEY=<applicationKey>
+S3_FORCE_PATH_STYLE=true
+
+# --- Control de gasto (todo en el plan gratuito) ---
+STUDIO_MAX_QUEUE_DEPTH=8          # nunca más de 8 trabajos esperando (protege la cola)
+STUDIO_DAILY_JOB_LIMIT=20         # 20 trabajos/24h: techo de comandos Redis y de egress B2
+STUDIO_MAX_ACTIVE_MEDIA_MB=2048   # 2 GB de trabajo activo (B2 gratis: 10 GB)
+STUDIO_FILE_TTL_MINUTES=30        # borra entradas y salidas 30 min después del alta
+```
+
+`STUDIO_WORKER_TOKEN` y `CRON_SECRET` ya existen y **no se tocan**.
+
+El modo se elige solo: con `UPSTASH_*` + `S3_*` presentes, `getServerConfig()` devuelve
+`mode=upstash_s3`; si además quedara `BLOB_READ_WRITE_TOKEN`, gana `upstash_s3` porque se evalúa
+primero (podés borrar el token de Blob sin romper nada).
+
+## 2. Controles de consumo implementados
+
+| Control | Dónde | Efecto |
+| --- | --- | --- |
+| `QUEUE_QUOTA_REACHED` (HTTP 429) | `checkQuota()` en `queueBackend.ts`, invocado por `POST /api/jobs` | Rechaza trabajo nuevo si la cola ya está llena |
+| `DAILY_QUOTA_REACHED` (HTTP 429) | idem | Techo de trabajos en 24 h (comandos Redis y egress) |
+| `STORAGE_QUOTA_REACHED` (HTTP 507) | idem | Proyecta bytes declarados de archivos activos y rechaza antes de escribir |
+| TTL obligatorio | `createQueueJob` / `cleanupExpiredQueueJobs` | `expiresAt` por trabajo; el cron diario y `GET /api/cleanup` purgan vencidos |
+| Purga al terminar | worker (`purgeInputs`) + `deleteQueueJob` | Borra foto/video/audio en cuanto el MP4 se sube |
+| URLs firmadas de vida corta | `s3SigV4.ts` | Subida 600 s; descarga firmada bajo demanda, sin exponer credenciales al navegador |
+| Validación de tamaño y firma binaria | `magicBytes.ts`, `MAX_BYTES` | Foto ≤15 MB, video ≤50 MB, audio ≤50 MB; rechazo 422 si el contenido no coincide |
+| Límite duro de cuerpo | `CHUNK_SIZE_BYTES` 3.5 MB | Nunca se supera el límite de 4.5 MB de las funciones Hobby |
+
+Presupuesto peor caso por trabajo: 50 MB (video) + 15 MB (foto) + 50 MB (audio) + salida MP4.
+Con `STUDIO_DAILY_JOB_LIMIT=20` el máximo diario teórico de egress queda muy por debajo de
+1 GB/día si los clips son cortos; para clips largos bajá el límite a 5–8.
+
+## 3. Pasos de activación (sin tocar producción antes del E2E)
+
+1. Crear **Upstash Redis** (plan Free, sin tarjeta) → copiar `UPSTASH_REDIS_REST_URL` / `TOKEN`.
+2. Crear **Backblaze B2** (10 GB gratis, sin tarjeta) → bucket **privado**; crear Application Key
+   con permiso sobre ese bucket; anotar `endpoint`, `region`, `keyID`, `applicationKey`.
+3. Cargar las variables del punto 1 en Vercel con target `preview` **solamente**.
+4. Desplegar un preview de la rama y ejecutar:
+   ```bash
+   node scripts/e2e_studio.mjs --api https://<preview> --wait 900
+   ```
+   (el preview requiere desactivar la protección SSO o usar el *Protection Bypass for Automation*).
+5. Con el E2E en verde, replicar las variables en `production` y promover el despliegue.
+
+## 4. Verificación sin quemar cuota
+
+- `GET /api/health` informa `mode`, `queueDepth`, `quotaPolicy` y bloqueadores reales.
+- `POST /api/jobs` con un archivo inválido consume **un** comando y devuelve 400/422 (no escribe).
+- `GET /api/cleanup` con `Authorization: Bearer $CRON_SECRET` purga vencidos y devuelve cuántos
+  objetos borró; sirve para dejar el bucket en cero antes de medir consumo.
+- Backblaze B2 → *Caps & Alerts*: fijar un **cap de 10 GB** y una alerta de egress. Upstash →
+  *Usage*: revisar comandos/día tras el primer E2E.
+
+## 5. Reversión
+
+Quitar `UPSTASH_*`/`S3_*` y reponer un `BLOB_READ_WRITE_TOKEN` válido devuelve el proyecto al
+modo `vercel_blob` sin cambios de código.

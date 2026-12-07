@@ -73,6 +73,12 @@ export interface S3Config {
   forcePathStyle: boolean;
 }
 
+export interface QuotaPolicy {
+  maxQueueDepth: number;
+  dailyJobLimit: number;
+  maxActiveMediaMb: number;
+}
+
 export interface ServerConfig {
   mode: BackendMode;
   workerUrl: string | null;
@@ -89,6 +95,7 @@ export interface ServerConfig {
   cronSecret: string | null;
   accessPin: string | null;
   vercelEnv: string;
+  quotas: QuotaPolicy;
 }
 
 export function getServerConfig(): ServerConfig {
@@ -146,6 +153,15 @@ export function getServerConfig(): ServerConfig {
     mode = 'worker_http';
   }
 
+  // Hard consumption limits: the free tiers (Upstash Redis commands, Backblaze B2
+  // storage/egress) are small, so the API refuses work before a quota is exceeded
+  // instead of discovering it through a provider error.
+  const quotas: QuotaPolicy = {
+    maxQueueDepth: clampInt(process.env.STUDIO_MAX_QUEUE_DEPTH, 8, 1, 50),
+    dailyJobLimit: clampInt(process.env.STUDIO_DAILY_JOB_LIMIT, 20, 1, 500),
+    maxActiveMediaMb: clampInt(process.env.STUDIO_MAX_ACTIVE_MEDIA_MB, 2048, 64, 8000),
+  };
+
   return {
     mode,
     workerUrl,
@@ -162,11 +178,18 @@ export function getServerConfig(): ServerConfig {
     cronSecret: trimOrNull(process.env.CRON_SECRET),
     accessPin: trimOrNull(process.env.STUDIO_ACCESS_PIN),
     vercelEnv: process.env.VERCEL_ENV || process.env.NODE_ENV || 'development',
+    quotas,
   };
 }
 
 export function isPullQueueMode(mode: BackendMode): mode is 'upstash_s3' | 'upstash_blob' | 'vercel_blob' {
   return mode === 'upstash_s3' || mode === 'upstash_blob' || mode === 'vercel_blob';
+}
+
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const parsed = Number.parseInt(raw ?? '', 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
 }
 
 function trimOrNull(value: string | undefined): string | null {

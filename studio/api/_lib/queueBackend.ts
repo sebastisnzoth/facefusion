@@ -445,6 +445,111 @@ async function authorizeJob(
  * storageReady=true on a deployment that could not accept a single job.
  * `/api/health` now uses this real write probe.
  */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** List the stored job records currently known to the backend (bounded). */
+async function listJobRecords(config: ServerConfig, limit = 50): Promise<StoredJobRecord[]> {
+  const records: StoredJobRecord[] = [];
+  if (usesRedis(config)) {
+    const ids = (await redisCmd<string[]>(config, ['SMEMBERS', REDIS_INDEX_KEY])) || [];
+    for (const id of ids.slice(0, limit)) {
+      const job = await loadJobRecord(config, id);
+      if (job) records.push(job);
+    }
+    return records;
+  }
+  if (usesBlob(config) && config.blobToken) {
+    const listing = await blobList({ prefix: BLOB_JOB_PREFIX, limit, token: config.blobToken });
+    for (const item of listing.blobs) {
+      const job = await readBlobJson<StoredJobRecord>(config.blobToken, item.pathname);
+      if (job) records.push(job);
+    }
+  }
+  return records;
+}
+
+function declaredJobBytes(job: StoredJobRecord): number {
+  const files = job.config?.files ?? {};
+  const sum = ['photo', 'video', 'audio'].reduce((total, kind) => {
+    const entry = (files as Record<string, { size?: number } | undefined>)[kind];
+    return total + (typeof entry?.size === 'number' ? entry.size : 0);
+  }, 0);
+  return sum;
+}
+
+export interface QuotaCheck {
+  ok: boolean;
+  status?: number;
+  code?: string;
+  error?: string;
+  usage: { queueDepth: number; activeMediaMb: number; jobsLast24h: number };
+  limits: { maxQueueDepth: number; dailyJobLimit: number; maxActiveMediaMb: number };
+}
+
+/**
+ * Refuse work BEFORE it exceeds a free-tier quota.
+ *
+ * Upstash Redis free tier counts every command and Backblaze B2 free tier caps stored
+ * bytes and daily egress, so the API enforces its own budget: queue depth, jobs per
+ * rolling 24h and total declared bytes of active jobs.
+ */
+export async function checkQuota(config: ServerConfig, incomingBytes: number): Promise<QuotaCheck> {
+  const limits = config.quotas;
+  const usage = { queueDepth: 0, activeMediaMb: 0, jobsLast24h: 0 };
+  let records: StoredJobRecord[] = [];
+  try {
+    records = await listJobRecords(config);
+  } catch {
+    // If the backend cannot be read we do not invent usage; the caller will fail anyway.
+    return { ok: true, usage, limits };
+  }
+
+  const now = Date.now();
+  let activeBytes = 0;
+  for (const job of records) {
+    if (job.status === 'en_cola') usage.queueDepth += 1;
+    if (job.status !== 'error') {
+      const created = Date.parse(job.createdAt);
+      if (Number.isFinite(created) && now - created <= DAY_MS) usage.jobsLast24h += 1;
+      if (job.status !== 'completado') activeBytes += declaredJobBytes(job);
+    }
+  }
+  usage.activeMediaMb = Math.round((activeBytes / (1024 * 1024)) * 10) / 10;
+
+  if (usage.queueDepth >= limits.maxQueueDepth) {
+    return {
+      ok: false,
+      status: 429,
+      code: 'QUEUE_QUOTA_REACHED',
+      error: `La cola ya tiene ${usage.queueDepth} trabajos pendientes (límite ${limits.maxQueueDepth}). Esperá a que el worker los procese antes de enviar más.`,
+      usage,
+      limits,
+    };
+  }
+  if (usage.jobsLast24h >= limits.dailyJobLimit) {
+    return {
+      ok: false,
+      status: 429,
+      code: 'DAILY_QUOTA_REACHED',
+      error: `Se alcanzó el límite de ${limits.dailyJobLimit} trabajos en 24 h (plan gratuito). Se renueva automáticamente.`,
+      usage,
+      limits,
+    };
+  }
+  const projectedMb = (activeBytes + incomingBytes) / (1024 * 1024);
+  if (projectedMb > limits.maxActiveMediaMb) {
+    return {
+      ok: false,
+      status: 507,
+      code: 'STORAGE_QUOTA_REACHED',
+      error: `El almacenamiento privado llegaría a ${projectedMb.toFixed(1)} MB y el límite configurado es ${limits.maxActiveMediaMb} MB. Borrá trabajos anteriores o esperá la limpieza automática.`,
+      usage,
+      limits,
+    };
+  }
+  return { ok: true, usage, limits };
+}
+
 export async function probeBlobWritable(
   config: ServerConfig,
 ): Promise<{ ok: boolean; error?: string }> {

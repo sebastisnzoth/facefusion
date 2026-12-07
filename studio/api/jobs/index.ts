@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { CHUNK_SIZE_BYTES, getServerConfig, isPullQueueMode, type MediaKind } from '../_lib/config';
-import { createQueueJob } from '../_lib/queueBackend';
+import { checkQuota, createQueueJob } from '../_lib/queueBackend';
 import {
   createWorkerDirectSignature,
   parseJobInput,
@@ -44,6 +44,21 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   if (isPullQueueMode(config.mode)) {
+    // Enforce the free-tier budget before touching private storage.
+    const incomingBytes = ['photo', 'video', 'audio'].reduce((total, kind) => {
+      const entry = parsed.value.files[kind as MediaKind];
+      return total + (entry ? entry.size : 0);
+    }, 0);
+    const quota = await checkQuota(config, incomingBytes);
+    if (!quota.ok) {
+      return res.status(quota.status ?? 429).json({
+        code: quota.code ?? 'QUOTA_REACHED',
+        status: 'error',
+        error: quota.error,
+        usage: quota.usage,
+        limits: quota.limits,
+      });
+    }
     try {
       const created = await createQueueJob(config, parsed.value);
       return res.status(201).json(created);

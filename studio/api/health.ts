@@ -94,6 +94,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       storageWritable,
       queueReady: q.queueReady,
       queueDepth: q.queueDepth,
+      quotaPolicy: config.quotas,
       workersOnline: q.workersOnline,
       workers: q.workers,
       engineStatus:
