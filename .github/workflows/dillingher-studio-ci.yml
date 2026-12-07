@@ -584,6 +584,60 @@ jobs:
               'previewHealthHttp': ((data.get('preview') or {}).get('health') or {}).get('httpStatus'),
           }
           print('::notice title=Kaggle Readonly Inspect::' + json.dumps(summary, ensure_ascii=False))
+          def emit(title, text):
+              safe = text.replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+              print(f'::notice title={title}::{safe[:3800]}')
+
+          k = data.get('kaggle') or {}
+          emit('All Account Kernels', json.dumps({
+              'list': (k.get('kernelsList') or {}).get('kernels', []),
+              'statuses': {
+                  slug: {
+                      'http': (v.get('apiStatus') or {}).get('statusCode'),
+                      'body': (v.get('apiStatus') or {}).get('body'),
+                  }
+                  for slug, v in (k.get('allKernelStatuses') or {}).items()
+              },
+              'myDatasets': k.get('myDatasets'),
+          }, ensure_ascii=False))
+
+          ed = (k.get('errorDiagnostics') or {}).get('sebastianzoth/dillingher-video') or {}
+          if ed:
+              emit('dillingher-video meta', json.dumps({
+                  'state': ed.get('state'),
+                  'failureMessage': ed.get('failureMessage'),
+                  'outputApiStatus': ed.get('outputApiStatus'),
+                  'outputFilesCount': ed.get('outputFilesCount'),
+                  'outputFiles': ed.get('outputFiles'),
+                  'apiLogLength': ed.get('apiLogLength'),
+                  'cliOutput': ed.get('cliOutput'),
+                  'cliOutputFiles': ed.get('cliOutputFiles'),
+                  'pullApiStatus': ed.get('pullApiStatus'),
+                  'pullMetadata': ed.get('pullMetadata'),
+                  'cellCount': ed.get('cellCount'),
+              }, ensure_ascii=False))
+              log_full = (ed.get('apiLogHead') or '')
+              if ed.get('apiLogTail'):
+                  log_full = log_full + '\n... [GAP] ...\n' + ed['apiLogTail']
+              if log_full:
+                  for idx in range(0, min(len(log_full), 11400), 3800):
+                      emit(f'dillingher-video apiLog #{idx//3800}', log_full[idx:idx+3800])
+              else:
+                  emit('dillingher-video apiLog empty', 'apiLogLength=0')
+              # Also check any downloaded .log / .txt / .json files from `kaggle kernels output`
+              logs_dir = pathlib.Path('/tmp/dillingher-kaggle-inspect/logs')
+              dl_files = sorted(logs_dir.glob('*')) if logs_dir.is_dir() else []
+              emit('Downloaded log files', json.dumps([{'name': f.name, 'size': f.stat().st_size} for f in dl_files]))
+              for f in dl_files[:3]:
+                  if f.name.endswith('.api.log'):
+                      continue
+                  content = f.read_text(encoding='utf-8', errors='replace')
+                  emit(f'File {f.name} tail', content[-3600:])
+              # Also check cell summaries / tracebacks / source
+              cells_json = json.dumps(ed.get('cells') or [], ensure_ascii=False)
+              emit('dillingher-video cells #0', cells_json[:3800])
+              if len(cells_json) > 3800:
+                  emit('dillingher-video cells #1', cells_json[3800:7600])
           sf = os.environ.get('GITHUB_STEP_SUMMARY')
           if sf:
               pathlib.Path(sf).write_text('```json\n' + json.dumps(summary, indent=2, ensure_ascii=False) + '\n```\n', encoding='utf-8')
