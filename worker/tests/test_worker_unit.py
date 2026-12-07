@@ -616,6 +616,81 @@ class StoreAndHttpSecurityTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_pull_worker_bypass_header_and_sso_detection(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from worker.pull_worker import StudioPullClient, is_vercel_sso_response
+        from worker.kaggle_inspect import redact
+
+        seen_api: list[dict[str, str]] = []
+        seen_ext: list[dict[str, str]] = []
+
+        class ApiHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get('Content-Length') or '0')
+                self.rfile.read(n)
+                seen_api.append({k.lower(): v for k, v in self.headers.items()})
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        class ExtS3Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen_ext.append({k.lower(): v for k, v in self.headers.items()})
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'hello-b2')
+
+        api_srv = ThreadingHTTPServer(('127.0.0.1', 0), ApiHandler)
+        ext_srv = ThreadingHTTPServer(('127.0.0.1', 0), ExtS3Handler)
+        threading.Thread(target=api_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=ext_srv.serve_forever, daemon=True).start()
+        try:
+            client = StudioPullClient(
+                f'http://127.0.0.1:{api_srv.server_address[1]}',
+                'tok_worker_unit',
+                'w-bypass',
+                protection_bypass='bypass_secret_xyz',
+            )
+            client.heartbeat({'executionProvider': 'cuda', 'ffmpegAvailable': True}, 'Tesla T4')
+            self.assertEqual(seen_api[0].get('x-vercel-protection-bypass'), 'bypass_secret_xyz')
+            self.assertEqual(seen_api[0].get('authorization'), 'Bearer tok_worker_unit')
+
+            # External S3/B2 presigned URL must NEVER receive worker bearer or Vercel bypass header
+            dest = Path(self.tmp.name) / 'ext_input.bin'
+            client.download_input({'url': f'http://127.0.0.1:{ext_srv.server_address[1]}/bucket/obj'}, dest)
+            self.assertIsNone(seen_ext[0].get('x-vercel-protection-bypass'))
+            self.assertIsNone(seen_ext[0].get('authorization'))
+        finally:
+            api_srv.shutdown()
+            api_srv.server_close()
+            ext_srv.shutdown()
+            ext_srv.server_close()
+
+        self.assertTrue(is_vercel_sso_response(401, '<title>Protected Deployment – Vercel</title>'))
+        self.assertFalse(is_vercel_sso_response(401, '{"error":"Unauthorized"}'))
+
+        # Verify read-only inspector redacts sensitive patterns
+        sample = 'Authorization: Bearer supersecret123456 KGAT_abcdef1234567890 K005SecretAppKeyValue1234567890 005a1b2c3d4e5f60000000001'
+        cleaned = redact(sample, ['supersecret123456'])
+        self.assertNotIn('supersecret123456', cleaned)
+        self.assertNotIn('KGAT_abcdef', cleaned)
+        self.assertNotIn('K005SecretAppKey', cleaned)
+        self.assertNotIn('005a1b2c3d4e5f6', cleaned)
+
+    def test_pull_worker_dataclass_result_no_subscript(self) -> None:
+        src = Path('worker/pull_worker.py').read_text(encoding='utf-8')
+        self.assertNotIn("result['sizeBytes']", src)
+        self.assertNotIn("result['durationSec']", src)
+        self.assertNotIn('result["sizeBytes"]', src)
+        self.assertNotIn('result["durationSec"]', src)
+
 
 if __name__ == '__main__':
     unittest.main()

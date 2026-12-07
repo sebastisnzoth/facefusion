@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5173",
-    "build": "tsc -b && vite build",
+    "build": "node scripts/check-env-shape.mjs && tsc -b && vite build",
     "lint": "eslint .",
     "typecheck": "tsc -b --noEmit && tsc -p tsconfig.api.json --noEmit",
     "preview": "vite preview --host 0.0.0.0 --port 4173"

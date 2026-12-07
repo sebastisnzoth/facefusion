@@ -44,12 +44,26 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       automaticCleanupEnabled: true,
       simulatedStatesDisabled: true,
     },
+    diagnostics: {
+      override: config.diagnostics.override,
+      issues: config.diagnostics.issues,
+      notices: config.diagnostics.notices,
+      sanitized: config.diagnostics.sanitized,
+      s3: config.diagnostics.s3,
+      upstash: config.diagnostics.upstash,
+      blobFallbackInUse: config.diagnostics.blobFallbackInUse,
+    },
   };
 
   if (isPullQueueMode(config.mode)) {
     const q = await getQueueHealth(config);
     const blockers: string[] = [];
     if (!q.storageReady && q.error) blockers.push(q.error);
+    for (const issue of config.diagnostics.issues) {
+      if (issue.severity === 'error') {
+        blockers.push(`[${issue.code}] ${issue.message}`);
+      }
+    }
     if (!config.workerToken) {
       blockers.push(
         'Falta configurar STUDIO_WORKER_TOKEN en Vercel para autenticar workers externos en /api/worker/*.',
@@ -178,6 +192,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
+  const diagBlockers = config.diagnostics.issues.map((i) => `[${i.code}] ${i.message}`);
+
   return res.status(200).json({
     ...base,
     configured: false,
@@ -187,11 +203,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     workersOnline: 0,
     workers: [],
     engineStatus: 'unconfigured',
-    blockers: [
-      'No hay almacenamiento privado externo ni worker FaceFusion configurado en las variables de entorno de Vercel (los proyectos Supabase existentes no se modifican).',
-      'Opción 1 (1 clic en Vercel Hobby, USD 0, sin tarjeta): habilitá Vercel Blob Private (BLOB_READ_WRITE_TOKEN) + STUDIO_WORKER_TOKEN y ejecutá worker/pull_worker.py en Kaggle T4 x2 o PC local.',
-      'Opción 2 (USD 0, sin tarjeta, 10 GB): configurá Upstash Redis (UPSTASH_REDIS_REST_URL/TOKEN) + Backblaze B2 (S3_*) + STUDIO_WORKER_TOKEN y ejecutá worker/pull_worker.py.',
-      'Opción 3 (HTTP directo con carga fragmentada 3.5 MB): configurá STUDIO_WORKER_URL + STUDIO_WORKER_TOKEN apuntando a worker/studio_server.py (PC local / HF Spaces CPU).',
-    ],
+    blockers:
+      diagBlockers.length > 0
+        ? diagBlockers
+        : [
+            'No hay almacenamiento privado externo ni worker FaceFusion configurado en las variables de entorno de Vercel (los proyectos Supabase existentes no se modifican).',
+            'Opción 1 (USD 0, sin tarjeta, 10 GB): configurá Upstash Redis (UPSTASH_REDIS_REST_URL/TOKEN) + Backblaze B2 (S3_*) + STUDIO_WORKER_TOKEN y ejecutá worker/pull_worker.py.',
+            'Opción 2 (Vercel Hobby, USD 0): habilitá Vercel Blob Private (BLOB_READ_WRITE_TOKEN) + STUDIO_WORKER_TOKEN y ejecutá worker/pull_worker.py.',
+            'Opción 3 (HTTP directo con carga fragmentada 3.5 MB): configurá STUDIO_WORKER_URL + STUDIO_WORKER_TOKEN apuntando a worker/studio_server.py.',
+          ],
   });
 }

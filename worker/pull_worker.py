@@ -82,18 +82,122 @@ def detect_provider_label() -> str:
     return os.environ.get('STUDIO_WORKER_PROVIDER', 'local')
 
 
+def is_vercel_sso_response(status_code: int, body: str) -> bool:
+    if status_code not in (401, 403):
+        return False
+    low = body.lower()
+    return 'vercel' in low and (
+        'authentication' in low
+        or 'protected deployment' in low
+        or 'sso' in low
+        or '_vercel_sso_nonce' in low
+    )
+
+
+def format_http_error(exc: HTTPError) -> str:
+    try:
+        raw = exc.read().decode('utf-8', errors='replace')
+    except Exception:
+        raw = ''
+    if is_vercel_sso_response(exc.code, raw):
+        return (
+            f'HTTP {exc.code} bloqueado por Vercel Deployment Protection (SSO). '
+            'Configurá VERCEL_AUTOMATION_BYPASS_SECRET (header x-vercel-protection-bypass) '
+            'en los secretos del worker/Kaggle o pasá --protection-bypass.'
+        )
+    snippet = ' '.join(raw.split())[:240]
+    return f'HTTP {exc.code}: {snippet}' if snippet else f'HTTP {exc.code}: {exc.reason}'
+
+
+def verify_cuda_runtime() -> Dict[str, Any]:
+    """Run a real ONNX Runtime CUDA tensor inference check (never simulates)."""
+    info: Dict[str, Any] = {
+        'gpuName': detect_gpu_name(),
+        'onnxruntimeVersion': None,
+        'availableProviders': [],
+        'activeProvider': None,
+        'cudaInferenceOk': False,
+        'error': None,
+    }
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+        import onnxruntime as ort  # type: ignore[import-not-found]
+        from onnx import TensorProto, helper  # type: ignore[import-not-found]
+
+        if hasattr(ort, 'preload_dlls'):
+            try:
+                ort.preload_dlls(directory=None)
+            except TypeError:
+                ort.preload_dlls()
+
+        info['onnxruntimeVersion'] = getattr(ort, '__version__', 'unknown')
+        info['availableProviders'] = list(ort.get_available_providers())
+
+        x = helper.make_tensor_value_info('x', TensorProto.FLOAT, [2])
+        y = helper.make_tensor_value_info('y', TensorProto.FLOAT, [2])
+        graph = helper.make_graph([helper.make_node('Add', ['x', 'x'], ['y'])], 'dillingher_cuda_probe', [x], [y])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)], ir_version=8)
+        session = ort.InferenceSession(model.SerializeToString(), providers=['CUDAExecutionProvider'])
+        active = session.get_providers()
+        info['activeProvider'] = active[0] if active else None
+        if info['activeProvider'] != 'CUDAExecutionProvider':
+            info['error'] = f'CUDAExecutionProvider no activo (providers={active}).'
+            return info
+        out = session.run(None, {'x': np.array([2.0, 3.0], dtype=np.float32)})[0]
+        if not np.allclose(out, np.array([4.0, 6.0], dtype=np.float32)):
+            info['error'] = f'Resultado de inferencia CUDA inesperado: {out.tolist()}'
+            return info
+        info['cudaInferenceOk'] = True
+    except Exception as exc:  # noqa: BLE001
+        info['error'] = f'{type(exc).__name__}: {exc}'
+    return info
+
+
+def _record_evidence(record: Dict[str, Any]) -> None:
+    ev_dir_raw = (os.environ.get('STUDIO_EVIDENCE_DIR') or '').strip()
+    if not ev_dir_raw:
+        return
+    try:
+        ev_dir = Path(ev_dir_raw)
+        ev_dir.mkdir(parents=True, exist_ok=True)
+        ev_file = ev_dir / 'worker-evidence.json'
+        existing = []
+        if ev_file.is_file():
+            try:
+                loaded = json.loads(ev_file.read_text(encoding='utf-8'))
+                if isinstance(loaded, list):
+                    existing = loaded
+            except Exception:
+                existing = []
+        existing.append(record)
+        ev_file.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+
+
 class StudioPullClient:
-    def __init__(self, api_url: str, worker_token: str, worker_id: str, timeout: int = 30) -> None:
+    def __init__(
+        self,
+        api_url: str,
+        worker_token: str,
+        worker_id: str,
+        timeout: int = 30,
+        protection_bypass: Optional[str] = None,
+    ) -> None:
         self.api_url = api_url.rstrip('/')
         self.worker_token = worker_token.strip()
         self.worker_id = worker_id
         self.timeout = timeout
+        self.protection_bypass = (protection_bypass or '').strip()
 
     def _headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         hdrs = {
             'Authorization': f'Bearer {self.worker_token}',
-            'User-Agent': 'dillingher-pull-worker/2.0',
+            'User-Agent': 'dillingher-pull-worker/2.1',
         }
+        # Sent ONLY to our own Vercel API endpoints — never attached to external S3/B2 presigned URLs.
+        if self.protection_bypass:
+            hdrs['x-vercel-protection-bypass'] = self.protection_bypass
         if extra:
             hdrs.update(extra)
         return hdrs
@@ -384,10 +488,25 @@ def process_claimed_job(
             f'Video MP4 listo ({result.size_bytes / (1024 * 1024):.2f} MB, {result.duration_sec:.2f}s). '
             'Archivos de entrada privados eliminados.',
             output_ready=True,
-            output_size_bytes=int(result['sizeBytes']),
-            output_duration_sec=float(result['durationSec']),
+            output_size_bytes=int(result.size_bytes),
+            output_duration_sec=float(result.duration_sec),
             purge_inputs=True,
         )
+        out_sha256 = hashlib.sha256(output_path.read_bytes()).hexdigest() if output_path.is_file() else None
+        _record_evidence({
+            'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'jobId': job_id,
+            'outcome': 'completed',
+            'sizeBytes': int(result.size_bytes),
+            'durationSec': float(result.duration_sec),
+            'width': int(result.width),
+            'height': int(result.height),
+            'fps': float(result.fps),
+            'videoCodec': result.video_codec,
+            'audioCodec': result.audio_codec,
+            'executionProvider': result.execution_provider,
+            'sha256': out_sha256,
+        })
         sys.stderr.write(
             f'[pull-worker] [{job_id[:8]}] COMPLETADO: {result.size_bytes} B, {result.duration_sec:.2f}s\n'
         )
@@ -395,6 +514,13 @@ def process_claimed_job(
     except Exception as exc:
         err_msg = str(exc).strip() or 'Error inesperado durante el procesamiento.'
         sys.stderr.write(f'[pull-worker] [{job_id[:8]}] ERROR: {err_msg}\n')
+        _record_evidence({
+            'timestamp': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'jobId': job_id,
+            'outcome': 'error',
+            'error': err_msg[:400],
+            'executionProvider': runtime.get('executionProvider'),
+        })
         client.update(
             job_id,
             'error',
@@ -441,12 +567,35 @@ def main() -> int:
     parser.add_argument('--max-jobs', type=int, default=0, help='Detener luego de N trabajos (0 = ilimitado)')
     parser.add_argument('--once', action='store_true', help='Procesar como máximo 1 trabajo y salir')
     parser.add_argument(
+        '--wait-for-job-seconds',
+        type=float,
+        default=float(os.environ.get('STUDIO_WAIT_FOR_JOB_SECONDS', '0')),
+        help='Con --once, esperar hasta N segundos enviando heartbeats reales antes de salir si la cola está vacía',
+    )
+    parser.add_argument(
+        '--protection-bypass',
+        default=os.environ.get('VERCEL_AUTOMATION_BYPASS_SECRET', ''),
+        help='Secreto opcional x-vercel-protection-bypass para acceder a despliegues Preview protegidos por SSO',
+    )
+    parser.add_argument(
+        '--verify-cuda',
+        action='store_true',
+        help='Ejecutar inferencia ONNX Runtime CUDA real como preflight antes de conectar (o salir con error si falla)',
+    )
+    parser.add_argument(
         '--ttl-minutes',
         type=int,
         default=DEFAULT_TTL_MINUTES,
         help='Informativo: retención configurada en el servidor',
     )
     args = parser.parse_args()
+
+    if args.verify_cuda:
+        cuda_info = verify_cuda_runtime()
+        sys.stderr.write(f'[pull-worker] CUDA preflight: {json.dumps(cuda_info, ensure_ascii=False)}\n')
+        if not cuda_info['cudaInferenceOk']:
+            sys.stderr.write(f'[pull-worker] ABORTADO: fallo CUDA preflight: {cuda_info.get("error")}\n')
+            return 4
 
     if not args.api_url or not args.token:
         sys.stderr.write(
@@ -457,8 +606,10 @@ def main() -> int:
 
     runtime = is_facefusion_runtime_ready()
     gpu_name = detect_gpu_name()
+    bypass_enabled = bool((args.protection_bypass or '').strip())
     sys.stderr.write(
         f'[pull-worker] Iniciando worker_id={args.worker_id} api={args.api_url} '
+        f'bypass_header={"on" if bypass_enabled else "off"} '
         f'provider={runtime.get("executionProvider")} gpu={gpu_name or "none"} '
         f'ff_ready={runtime.get("facefusionEntryExists") and runtime.get("pythonDepsReady") and runtime.get("contentAnalyserIntact")} ffmpeg={runtime.get("ffmpegAvailable")} '
         f'content_analyser_crc={runtime.get("contentAnalyserHash")}\n'
@@ -467,7 +618,12 @@ def main() -> int:
         sys.stderr.write('[pull-worker] ABORTADO: content_analyser.py no coincide con el CRC oficial.\n')
         return 3
 
-    client = StudioPullClient(args.api_url, args.token, args.worker_id)
+    client = StudioPullClient(
+        args.api_url,
+        args.token,
+        args.worker_id,
+        protection_bypass=args.protection_bypass,
+    )
     stopping = threading.Event()
 
     def handle_sig(_sig: int, _frame: Any) -> None:
@@ -480,6 +636,7 @@ def main() -> int:
     last_hb = 0.0
     processed = 0
     limit = 1 if args.once else args.max_jobs
+    wait_deadline = time.monotonic() + max(0.0, float(args.wait_for_job_seconds))
 
     while not stopping.is_set():
         now = time.monotonic()
@@ -487,16 +644,26 @@ def main() -> int:
             try:
                 client.heartbeat(runtime, gpu_name, status='ready')
                 last_hb = now
-            except (HTTPError, URLError, Exception) as exc:
+                sys.stderr.write(f'[pull-worker] Heartbeat OK ({time.strftime("%H:%M:%SZ", time.gmtime())})\n')
+            except HTTPError as exc:
+                sys.stderr.write(f'[pull-worker] Error heartbeat: {format_http_error(exc)}\n')
+                if args.once and time.monotonic() >= wait_deadline:
+                    return 5
+                stopping.wait(min(15.0, args.poll_seconds * 2))
+                continue
+            except (URLError, Exception) as exc:
                 sys.stderr.write(f'[pull-worker] Error heartbeat: {exc}\n')
+                if args.once and time.monotonic() >= wait_deadline:
+                    return 5
                 stopping.wait(min(15.0, args.poll_seconds * 2))
                 continue
 
         try:
             job = client.claim()
         except HTTPError as exc:
-            body = exc.read().decode('utf-8', errors='replace')[:240]
-            sys.stderr.write(f'[pull-worker] Error claim HTTP {exc.code}: {body}\n')
+            sys.stderr.write(f'[pull-worker] Error claim: {format_http_error(exc)}\n')
+            if args.once and time.monotonic() >= wait_deadline:
+                return 5
             stopping.wait(min(20.0, args.poll_seconds * 2))
             continue
         except Exception as exc:
@@ -512,7 +679,7 @@ def main() -> int:
             if limit > 0 and processed >= limit:
                 break
         else:
-            if args.once:
+            if args.once and time.monotonic() >= wait_deadline:
                 sys.stderr.write('[pull-worker] Sin trabajos pendientes en cola (--once).\n')
                 break
             stopping.wait(args.poll_seconds)

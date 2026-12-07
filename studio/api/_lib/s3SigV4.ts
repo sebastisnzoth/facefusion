@@ -166,3 +166,103 @@ export async function deleteS3Objects(s3: S3Config, keys: string[]): Promise<num
   }
   return deleted;
 }
+
+function extractXmlTag(xml: string, tag: string): string | null {
+  const re = new RegExp(`<${tag}>([^<]{1,240})</${tag}>`, 'i');
+  const m = re.exec(xml);
+  return m ? m[1].trim() : null;
+}
+
+export interface S3RoundTripProbe {
+  ok: boolean;
+  step: 'put' | 'get' | 'delete' | 'done';
+  httpStatus: number;
+  s3Code: string | null;
+  s3Message: string | null;
+  latencyMs: number;
+}
+
+/**
+ * Active minimal round-trip probe (PUT -> GET -> DELETE of a 12-byte object).
+ * Never returns presigned URLs or credentials.
+ */
+export async function probeS3RoundTrip(s3: S3Config): Promise<S3RoundTripProbe> {
+  const started = Date.now();
+  const nonce = crypto.randomBytes(8).toString('hex');
+  const key = `_dillingher_diag/probe-${nonce}.txt`;
+  const payload = Buffer.from(`ok:${nonce}`, 'utf8');
+
+  try {
+    const putUrl = createS3PresignedUrl(s3, {
+      method: 'PUT',
+      key,
+      expiresInSec: 60,
+      contentType: 'text/plain',
+    });
+    const putRes = await fetch(putUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'text/plain' },
+      body: payload,
+    });
+    if (!putRes.ok) {
+      const txt = await putRes.text().catch(() => '');
+      return {
+        ok: false,
+        step: 'put',
+        httpStatus: putRes.status,
+        s3Code: extractXmlTag(txt, 'Code'),
+        s3Message: extractXmlTag(txt, 'Message'),
+        latencyMs: Date.now() - started,
+      };
+    }
+
+    const getUrl = createS3PresignedUrl(s3, { method: 'GET', key, expiresInSec: 60 });
+    const getRes = await fetch(getUrl, { method: 'GET' });
+    if (!getRes.ok) {
+      const txt = await getRes.text().catch(() => '');
+      await deleteS3Objects(s3, [key]);
+      return {
+        ok: false,
+        step: 'get',
+        httpStatus: getRes.status,
+        s3Code: extractXmlTag(txt, 'Code'),
+        s3Message: extractXmlTag(txt, 'Message'),
+        latencyMs: Date.now() - started,
+      };
+    }
+    const got = Buffer.from(await getRes.arrayBuffer());
+    const matched = got.equals(payload);
+
+    const delUrl = createS3PresignedUrl(s3, { method: 'DELETE', key, expiresInSec: 60 });
+    const delRes = await fetch(delUrl, { method: 'DELETE' });
+    if (!delRes.ok && delRes.status !== 204 && delRes.status !== 404) {
+      const txt = await delRes.text().catch(() => '');
+      return {
+        ok: false,
+        step: 'delete',
+        httpStatus: delRes.status,
+        s3Code: extractXmlTag(txt, 'Code'),
+        s3Message: extractXmlTag(txt, 'Message'),
+        latencyMs: Date.now() - started,
+      };
+    }
+
+    return {
+      ok: matched,
+      step: 'done',
+      httpStatus: 200,
+      s3Code: matched ? null : 'PAYLOAD_MISMATCH',
+      s3Message: matched ? null : 'Los bytes leídos no coinciden con los escritos.',
+      latencyMs: Date.now() - started,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      step: 'put',
+      httpStatus: -1,
+      s3Code: 'NETWORK_ERROR',
+      s3Message: err instanceof Error ? err.message.slice(0, 180) : 'Error de red en S3/B2.',
+      latencyMs: Date.now() - started,
+    };
+  }
+}

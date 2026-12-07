@@ -38,7 +38,7 @@ try {
   );
 
   const require = createRequire(import.meta.url);
-  const { getServerConfig, isPullQueueMode, CHUNK_SIZE_BYTES } = require(path.join(outDir, 'config.js'));
+  const { getServerConfig, isPullQueueMode, CHUNK_SIZE_BYTES, diagnoseS3CredentialShape } = require(path.join(outDir, 'config.js'));
   const { createS3PresignedUrl } = require(path.join(outDir, 's3SigV4.js'));
   const { parseChunkHeaders, createWorkerDirectSignature } = require(path.join(outDir, 'security.js'));
   const { validateMagicBytes } = require(path.join(outDir, 'magicBytes.js'));
@@ -48,6 +48,7 @@ try {
     'KV_REST_API_URL', 'KV_REST_API_TOKEN',
     'BLOB_READ_WRITE_TOKEN',
     'S3_ENDPOINT', 'S3_REGION', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY',
+    'STUDIO_BACKEND_MODE', 'STUDIO_DIAG_TOKEN', 'Dillingher_api_key_Buket',
     'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY',
     'STUDIO_WORKER_URL', 'STUDIO_WORKER_TOKEN',
   ];
@@ -146,13 +147,75 @@ try {
   assert.equal(validateMagicBytes('photo', Buffer.from('not-jpeg-header-at-all')).valid, false);
   assert.equal(validateMagicBytes('video', Buffer.from([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32, 0, 0, 0, 0])).valid, true);
 
+  // 6. Zero-secret Backblaze B2 credential shape diagnostics + strict STUDIO_BACKEND_MODE
+  const fakeAppKeyId = '005a1b2c3d4e5f60000000009';
+  const fakeAppSecret = 'K005AbCdEfGhIjKlMnOpQrStUvWxYz1';
+  const okShape = diagnoseS3CredentialShape(`  "${fakeAppKeyId}"\u200B `, fakeAppSecret);
+  assert.equal(okShape.keyId.format, 'b2_app_key_id_25hex');
+  assert.equal(okShape.keyId.sanitizedLength, 25);
+  assert.equal(okShape.keyId.hasEdgeWhitespace, true);
+  assert.equal(okShape.keyId.hasInvisibleUnicode, true);
+  assert.equal(okShape.keyId.hasQuotes, true);
+  assert.equal(okShape.secret.startsWithK00, true);
+  assert.equal(okShape.pairSwapped, false);
+  // Zero secret characters may ever appear in serialized diagnostics
+  const serializedOk = JSON.stringify(okShape);
+  assert.ok(!serializedOk.includes(fakeAppKeyId));
+  assert.ok(!serializedOk.includes('a1b2c3'));
+  assert.ok(!serializedOk.includes(fakeAppSecret));
+  assert.ok(!serializedOk.includes('AbCdEf'));
+
+  // 12-char B2 Master Key ID (rejected by B2 S3 API with Malformed Access Key Id)
+  assert.equal(
+    diagnoseS3CredentialShape('a1b2c3d4e5f6', fakeAppSecret).keyId.format,
+    'b2_master_key_id_12hex_invalid_for_s3',
+  );
+  // Swapped keyID <-> applicationKey
+  const swapped = diagnoseS3CredentialShape(fakeAppSecret, fakeAppKeyId);
+  assert.equal(swapped.keyId.format, 'b2_secret_swapped_k00');
+  assert.equal(swapped.pairSwapped, true);
+  // Pasted with label prefix
+  assert.equal(
+    diagnoseS3CredentialShape(`keyID: ${fakeAppKeyId}`, fakeAppSecret).keyId.format,
+    'contains_label_or_kv',
+  );
+  // Pasted keyName instead of keyID
+  assert.equal(
+    diagnoseS3CredentialShape('Dillingher_api_key_Buket', fakeAppSecret).keyId.format,
+    'non_hex_identifier',
+  );
+  // Strict STUDIO_BACKEND_MODE=upstash_s3 must NOT fall back to suspended Vercel Blob
+  clearEnv();
+  process.env.STUDIO_BACKEND_MODE = 'upstash_s3';
+  process.env.BLOB_READ_WRITE_TOKEN = 'vercel_blob_rw_suspended_store';
+  process.env.UPSTASH_REDIS_REST_URL = 'https://redis.upstash.io';
+  process.env.UPSTASH_REDIS_REST_TOKEN = 'upstash_tok';
+  const strictCfg = getServerConfig();
+  assert.equal(strictCfg.mode, 'unconfigured');
+  assert.equal(strictCfg.diagnostics.blobFallbackInUse, false);
+  assert.ok(strictCfg.diagnostics.issues.some((i) => i.code === 'S3_INCOMPLETE'));
+
+  // Sanitizers repair missing https:// and uppercase bucket without mutating valid keyID
+  process.env.S3_ENDPOINT = '  s3.us-west-004.backblazeb2.com/extra  ';
+  process.env.S3_REGION = 'us-west-004';
+  process.env.S3_BUCKET = '  Dillingher-Private ';
+  process.env.S3_ACCESS_KEY_ID = `\uFEFF"${fakeAppKeyId}"\n`;
+  process.env.S3_SECRET_ACCESS_KEY = ` ${fakeAppSecret} `;
+  const repairedCfg = getServerConfig();
+  assert.equal(repairedCfg.mode, 'upstash_s3');
+  assert.equal(repairedCfg.s3.endpoint, 'https://s3.us-west-004.backblazeb2.com');
+  assert.equal(repairedCfg.s3.bucket, 'dillingher-private');
+  assert.equal(repairedCfg.s3.accessKeyId, fakeAppKeyId);
+  assert.equal(repairedCfg.s3.secretAccessKey, fakeAppSecret);
+  assert.equal(repairedCfg.diagnostics.issues.length, 0);
+
   // Restore env
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
 
-  console.log('PASS: all studio/api/_lib logic tests passed (5/5 groups).');
+  console.log('PASS: all studio/api/_lib logic tests passed (6/6 groups).');
 } finally {
   fs.rmSync(outDir, { recursive: true, force: true });
 }
