@@ -29,6 +29,14 @@ on:
         description: 'URL HTTPS de Vercel para verificar con Playwright (opcional)'
         type: string
         default: 'https://dillingher-video-studio.vercel.app'
+      run_kaggle_inspect:
+        description: 'Inspeccion READ-ONLY de kernels Kaggle (estados + logs de ERROR) y probe opcional del preview'
+        type: boolean
+        default: false
+      preview_probe_url:
+        description: 'URL HTTPS de preview Vercel para probe READ-ONLY (solo /api/health y /api/diagnostics)'
+        type: string
+        default: 'https://dillingher-video-studio-24l1tyeei-sebastisnzoths-projects.vercel.app'
 
 permissions:
   contents: read
@@ -36,6 +44,7 @@ permissions:
 jobs:
   frontend-verify:
     name: Frontend lint, typecheck, API logic tests & build
+    if: github.event_name != 'workflow_dispatch' || inputs.run_kaggle_inspect != true || inputs.run_engine_acceptance == true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -62,6 +71,7 @@ jobs:
 
   worker-unit-tests:
     name: Worker unit tests (incl. >4.5MB chunks, HMAC, pull protocol) & safety check
+    if: github.event_name != 'workflow_dispatch' || inputs.run_kaggle_inspect != true || inputs.run_engine_acceptance == true
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -85,7 +95,7 @@ jobs:
   ui-playwright-verify:
     name: UI live Vercel audit & responsive screenshots
     needs: frontend-verify
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && (inputs.run_kaggle_inspect != true || inputs.run_engine_acceptance == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -524,3 +534,64 @@ jobs:
           name: dillingher-acceptance-3s-10s
           path: /tmp/dillingher-acceptance
           retention-days: 7
+
+  kaggle-readonly-inspect:
+    name: Kaggle READ-ONLY status & error log inspect (+ optional preview health probe)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_kaggle_inspect == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install kaggle CLI for read-only status/output queries
+        run: python -m pip install --no-cache-dir --quiet kaggle
+      - name: Run strictly read-only Kaggle & Preview diagnostic (redacted)
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          STUDIO_DIAG_TOKEN: ${{ secrets.STUDIO_DIAG_TOKEN }}
+          STUDIO_WORKER_TOKEN: ${{ secrets.STUDIO_WORKER_TOKEN }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          PREVIEW_PROBE_URL: ${{ inputs.preview_probe_url }}
+        run: |
+          python -u worker/kaggle_inspect.py \
+            --out-dir /tmp/dillingher-kaggle-inspect \
+            --preview-url "$PREVIEW_PROBE_URL"
+      - name: Emit sanitized inspection notice to job summary
+        if: always()
+        run: |
+          python - <<'EOF'
+          import json, os, pathlib
+          rp = pathlib.Path('/tmp/dillingher-kaggle-inspect/kaggle-inspect-report.json')
+          if not rp.is_file():
+              print('No report file produced.')
+              raise SystemExit(0)
+          data = json.loads(rp.read_text(encoding='utf-8'))
+          summary = {
+              'generatedAt': data.get('generatedAt'),
+              'secretPresence': data.get('secretPresence'),
+              'tracked': {
+                  k: {
+                      'http': (v.get('apiStatus') or {}).get('statusCode'),
+                      'status': ((v.get('apiStatus') or {}).get('body') or {}).get('status') if isinstance((v.get('apiStatus') or {}).get('body'), dict) else None,
+                      'failureMessage': ((v.get('apiStatus') or {}).get('body') or {}).get('failureMessage') if isinstance((v.get('apiStatus') or {}).get('body'), dict) else None,
+                  }
+                  for k, v in (data.get('kaggle') or {}).get('trackedStatuses', {}).items()
+              },
+              'modelDatasetHttp': ((data.get('kaggle') or {}).get('modelDataset') or {}).get('statusCode'),
+              'previewHealthHttp': ((data.get('preview') or {}).get('health') or {}).get('httpStatus'),
+          }
+          print('::notice title=Kaggle Readonly Inspect::' + json.dumps(summary, ensure_ascii=False))
+          sf = os.environ.get('GITHUB_STEP_SUMMARY')
+          if sf:
+              pathlib.Path(sf).write_text('```json\n' + json.dumps(summary, indent=2, ensure_ascii=False) + '\n```\n', encoding='utf-8')
+          EOF
+      - name: Upload sanitized read-only inspect artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dillingher-kaggle-inspect
+          path: /tmp/dillingher-kaggle-inspect
+          retention-days: 3
