@@ -60,6 +60,35 @@ Presupuesto peor caso por trabajo: 50 MB (video) + 15 MB (foto) + 50 MB (audio) 
 Con `STUDIO_DAILY_JOB_LIMIT=20` el máximo diario teórico de egress queda muy por debajo de
 1 GB/día si los clips son cortos; para clips largos bajá el límite a 5–8.
 
+## 2.a Causa raíz del `mode: upstash_blob` en el preview (corregida)
+
+Síntoma: `/api/health` devolvía `mode: upstash_blob`, `configured: false`, `engineStatus: error`.
+
+Diagnóstico con evidencia (API de Vercel, sin leer valores):
+
+| Hecho verificado | Dato |
+| --- | --- |
+| Variables `S3_*` adjuntas al deployment `dpl_Dv9Q…` | sí, las 5 (`build.env` y `env`) |
+| Fecha de creación de las variables | 02:47–03:00Z |
+| Fecha del deployment | 03:00:42Z (posterior) |
+| Comportamiento del código anterior | `s3 = null` si **cualquiera** de las 4 claves está vacía; luego `upstash_blob` si hay `BLOB_READ_WRITE_TOKEN` |
+
+Conclusión: el deployment tenía las variables, pero **al menos un valor llegó vacío o inválido**
+(p. ej. `S3_SECRET_ACCESS_KEY` vacío teniendo la clave real en `Dillingher_api_key_Buket`), y el
+código anterior caía en silencio al store de Vercel Blob **suspendido**. No era un problema de
+alcance de entorno ni de rama.
+
+Correcciones:
+
+1. `STUDIO_BACKEND_MODE=upstash_s3` fuerza el modo pedido; si falta algo, la API queda en
+   `unconfigured` y lo dice, **nunca** cae a Blob.
+2. Un B2 incompleto (`S3_INCOMPLETE`) o inválido (región/bucket/http/espacios) ya no se anuncia
+   como listo (`s3Usable`).
+3. `/api/health` publica `diagnostics` (presencia, esquema, coincidencia región/endpoint,
+   validez del bucket) **sin valores**.
+4. `GET /api/diagnostics?token=$STUDIO_DIAG_TOKEN` ejecuta la prueba real de Redis y B2 desde
+   dentro del deployment (necesario porque los valores `sensitive` no son legibles por API).
+
 ## 2.b Verificación ya ejecutada (prueba de integración real, sin cuentas)
 
 `studio/scripts/test-upstash-s3-backend.mjs` (también `npm run test:backend`, y paso del
