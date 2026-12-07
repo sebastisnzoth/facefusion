@@ -125,12 +125,18 @@ Modelos: open-weight locales. Runner gratuito. **USD 0**.
 | Limpieza de temporales | **PASS** | purga + DELETE + 404 |
 | Sugerencia: UI refleja estado real | **FAIL (corregido, no desplegado)** | health decía `storageReady:true` con el store suspendido |
 | Flujo hospedado en Vercel (crear trabajo → MP4 descargable desde la web) | **BLOCKED** | `Vercel Blob: This store has been suspended.` |
-| Worker Kaggle automatizado desde Actions | **BLOCKED** | falta `KAGGLE_API_TOKEN` en `sebastisnzoth/facefusion` |
-| Worker Kaggle en GPU T4 con inferencia CUDA | **NOT TESTED** | requiere lo anterior |
+| Worker Kaggle automatizado desde Actions | **PASS** | run `47735109394`, `tokenPresent:true` |
+| Worker Kaggle en GPU T4 con inferencia CUDA | **BLOCKED (externo)** | kernel `sebastianzoth/dillingher-gpu-aceptacion` en `QUEUED` desde 2026-12-07T02:23Z; diagnóstico real: 6 kernels, 2 en cola, **ninguno ejecutándose** (`reports/kaggle/latest-diagnose.json`) |
 | Validación del `health` corregido en runtime | **NOT TESTED** | el preview queda tras SSO de Vercel (`public:false`) |
 | `ci` upstream (matriz macOS) | **FAIL (externo)** | `AnimMouse/setup-ffmpeg@v1` |
 | Regresión del bug de dataclass | **PASS** | `worker/tests/test_worker_unit.py::test_completed_job_reports_completado_and_records_evidence` (13/13 tests) |
 | `Dillingher Studio CI & Validation` (lint, typecheck, lógica de API, build, auditoría UI) | **PASS** | ejecuciones 47732877350 y 47733744326 |
+| Backend `upstash_s3` (cola Redis + B2 privado + firmas + cuotas + TTL) | **PASS** | `studio/scripts/test-upstash-s3-backend.mjs` → 10/10 grupos contra el código real |
+| Registro real de trabajo → validación de firmas → `en_cola` | **PASS** | grupo 4 del test: `startQueueJob` lee cabeceras por S3 firmado y valida magic bytes |
+| Reclamo atómico por un solo worker | **PASS** | grupo 5: segundo `claimNextQueueJob` devuelve `null` |
+| URLs temporales de subida/descarga/entrega | **PASS** | 600 s subida, 900 s entradas, 120 s descarga final (grupos 2, 4, 6) |
+| Borrado manual y automático por TTL | **PASS** | grupos 8 y 9 (`deleteQueueJob`, `cleanupExpiredQueueJobs`) |
+| Activación en Vercel del backend `upstash_s3` | **BLOCKED** | requiere credenciales Upstash + B2 del titular (ver B1) |
 | Costos | **PASS** | USD 0: runner gratuito, modelos open-weight, plan Hobby |
 
 ---
@@ -145,7 +151,10 @@ puede ampliar cuota. Opciones, en orden de simplicidad:
 1. Vercel → Project `dillingher-video-studio` → Storage → Blob: revisar el estado del store y,
    si está agotado, **crear un store nuevo** (Hobby, 1 GB gratis) y renovar `BLOB_READ_WRITE_TOKEN`.
 2. Esperar el reinicio de cuota del ciclo mensual.
-3. Alternativa USD 0 sin tarjeta: Upstash Redis + Backblaze B2 (modo `upstash_s3`).
+3. Alternativa USD 0 sin tarjeta **ya implementada y probada**: Upstash Redis + Backblaze B2
+   (modo `upstash_s3`). El código no necesita cambios; solo faltan las credenciales gratuitas
+   del titular. Ver `docs/DILLINGHER_BACKEND_UPSTASH_B2.md` para las variables exactas y el
+   orden de activación (preview primero, producción al final).
 
 Tras cualquiera de ellas basta ejecutar la prueba E2E ya incluida (`.dillingher/e2e/*.txt`).
 

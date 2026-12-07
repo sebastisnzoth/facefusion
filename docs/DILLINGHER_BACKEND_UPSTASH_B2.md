@@ -60,6 +60,31 @@ Presupuesto peor caso por trabajo: 50 MB (video) + 15 MB (foto) + 50 MB (audio) 
 Con `STUDIO_DAILY_JOB_LIMIT=20` el máximo diario teórico de egress queda muy por debajo de
 1 GB/día si los clips son cortos; para clips largos bajá el límite a 5–8.
 
+## 2.b Verificación ya ejecutada (prueba de integración real, sin cuentas)
+
+`studio/scripts/test-upstash-s3-backend.mjs` (también `npm run test:backend`, y paso del
+workflow `Dillingher Studio CI & Validation`) compila los módulos TypeScript **reales** de
+`studio/api/_lib` y los ejecuta contra un Upstash REST en memoria con el mismo protocolo que
+el código usa, más un S3 simulado que guarda los bytes subidos. Resultado verificado:
+**10/10 grupos PASS**.
+
+| Grupo | Qué demuestra |
+| --- | --- |
+| 1 | `getServerConfig()` resuelve `mode=upstash_s3` y aplica los topes |
+| 2 | Subida directa firmada (600 s) — los archivos no pasan por Vercel |
+| 3 | `checkQuota` acepta el trabajo dentro del presupuesto |
+| 4 | `startQueueJob` lee cabeceras por S3 firmado (900 s), valida magic bytes y encola; la salida se sube directa con URL de 1800 s |
+| 5 | Reclamo atómico: un segundo worker recibe `null` |
+| 6 | Progreso real del worker y descarga final firmada de 120 s |
+| 7 | Tope de cola (`QUEUE_QUOTA_REACHED`) |
+| 8 | Borrado manual elimina el trabajo y bloquea la descarga |
+| 9 | `cleanupExpiredQueueJobs` purga por TTL |
+| 10 | Tope diario (`DAILY_QUOTA_REACHED`) |
+
+Esto prueba el camino completo de la API sin gastar un solo comando de Upstash ni un byte de B2.
+Lo único que la prueba no puede cubrir es la red real de ambos proveedores y el dominio de
+Vercel: eso lo valida el E2E del punto 3.
+
 ## 3. Pasos de activación (sin tocar producción antes del E2E)
 
 1. Crear **Upstash Redis** (plan Free, sin tarjeta) → copiar `UPSTASH_REDIS_REST_URL` / `TOKEN`.
