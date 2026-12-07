@@ -21,7 +21,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -126,7 +126,10 @@ function buildFixtures() {
     run('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=220:duration=3', '-ar', '16000', '-ac', '1', audio]);
     step('fixtures:audio', 'PASS', { note: 'synthetic tone fallback (espeak-ng unavailable)' });
   } else {
-    run('ffmpeg', ['-y', '-i', audio, '-t', '3', '-ar', '16000', '-ac', '1', audio]);
+    // ffmpeg cannot rewrite the same path in place: normalise to a temp file first.
+    const normalised = `${audio}.norm.wav`;
+    run('ffmpeg', ['-y', '-i', audio, '-t', '3', '-ar', '16000', '-ac', '1', normalised]);
+    renameSync(normalised, audio);
     step('fixtures:audio', 'PASS', { note: 'synthetic espeak-ng voice' });
   }
 
