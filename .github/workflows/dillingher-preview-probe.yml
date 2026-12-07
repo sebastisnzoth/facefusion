@@ -1,0 +1,92 @@
+name: Dillingher preview reachability probe
+
+# Answers one question only: can an unauthenticated HTTP client reach the preview API,
+# or does Vercel Deployment Protection (SSO) intercept it?
+#
+# Trigger: push a file .dillingher/probe/<stamp>.txt whose single line is the base URL
+# to probe, e.g. https://dillingher-video-studio-xxxx.vercel.app
+
+on:
+  workflow_dispatch:
+    inputs:
+      api:
+        description: Base URL to probe
+        required: true
+  push:
+    branches: ['arena/5f92beec-facefusion']
+    paths:
+      - '.dillingher/probe/*.txt'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dillingher-preview-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROBE_API: ''
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve target URL
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "PROBE_API=${{ github.event.inputs.api }}" >> "$GITHUB_ENV"
+          else
+            file=$(git diff --name-only HEAD~1 HEAD -- '.dillingher/probe/*.txt' | tail -1)
+            [ -z "$file" ] && { echo "No probe file"; exit 0; }
+            echo "PROBE_API=$(head -1 "$file" | tr -d '\r\n ')" >> "$GITHUB_ENV"
+          fi
+
+      - name: Probe /api/health (no credentials)
+        run: |
+          set -euo pipefail
+          echo "Target: $PROBE_API"
+          code=$(curl -sS -o /tmp/health.json -w '%{http_code}' --max-time 30 "$PROBE_API/api/health" || echo 000)
+          echo "HTTP_STATUS=$code"
+          echo "----- first 3 KB of body (or redirect/SSO page) -----"
+          head -c 3000 /tmp/health.json || true
+          echo
+          echo "----- markers -----"
+          grep -q '<!DOCTYPE html>' /tmp/health.json 2>/dev/null && echo "BODY_IS_HTML=1" || echo "BODY_IS_HTML=0"
+          python3 - <<'PY' || true
+          import json
+          try:
+              d = json.load(open('/tmp/health.json'))
+              print('MODE=', d.get('mode'))
+              print('CONFIGURED=', d.get('configured'))
+              print('STORAGE_READY=', d.get('storageReady'))
+              print('STORAGE_WRITABLE=', d.get('storageWritable'))
+              print('ISSUES=', [i.get('code') for i in (d.get('diagnostics') or {}).get('issues', [])])
+              print('MISSING=', [i.get('missing') for i in (d.get('diagnostics') or {}).get('issues', []) if i.get('missing')])
+          except Exception as exc:
+              print('NOT_JSON=', exc)
+          PY
+
+      - name: Write report to the branch
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p reports/preview
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          cp /tmp/health.json "reports/preview/health-$stamp.json" 2>/dev/null || true
+          {
+            echo "# Preview reachability probe $stamp"
+            echo "- target: $PROBE_API"
+            echo "- http_status: ${HTTP_STATUS:-unknown}"
+            grep -q '<!DOCTYPE html>' "reports/preview/health-$stamp.json" 2>/dev/null \
+              && echo "- body: HTML (deployment protection)" || echo "- body: JSON/other"
+          } > "reports/preview/probe-$stamp.md"
+          git config user.name 'dillingher-probe'
+          git config user.email 'probe@dillingher.invalid'
+          git add reports/preview
+          git commit -m "chore(probe): preview reachability $stamp [skip ci]" || echo 'nothing to commit'
+          git push || true
