@@ -29,7 +29,14 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(HERE, '..');
 
 function parseArgs(argv) {
-  const args = { api: 'https://dillingher-video-studio.vercel.app', out: 'reports/e2e', wait: '1800', pin: '', 'skip-download': false };
+  const args = {
+    api: 'https://dillingher-video-studio.vercel.app',
+    out: 'reports/e2e',
+    wait: '1800',
+    pin: '',
+    bypass: process.env.VERCEL_AUTOMATION_BYPASS_SECRET ?? '',
+    'skip-download': false,
+  };
   for (let i = 2; i < argv.length; i += 1) {
     const token = argv[i];
     if (!token.startsWith('--')) continue;
@@ -49,6 +56,11 @@ const args = parseArgs(process.argv);
 const API = String(args.api).replace(/\/+$/, '');
 const OUT_DIR = join(REPO_ROOT, args.out);
 const WAIT_SECONDS = Number(args.wait) || 1800;
+// Vercel Deployment Protection ("Protection Bypass for Automation"). Without it a
+// preview answers 401 with an SSO page, which would look like an API failure.
+const EXTRA_HEADERS = {};
+if (args.bypass) EXTRA_HEADERS['x-vercel-protection-bypass'] = String(args.bypass);
+if (args['set-bypass-cookie']) EXTRA_HEADERS['x-vercel-set-bypass-cookie'] = 'samesitenone';
 
 function run(cmd, cmdArgs, opts = {}) {
   return execFileSync(cmd, cmdArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts });
@@ -64,6 +76,7 @@ function tryRun(cmd, cmdArgs) {
 
 const report = {
   probe: 'e2e-studio',
+  protectionBypassUsed: Boolean(args.bypass),
   startedAt: new Date().toISOString(),
   api: API,
   steps: [],
@@ -79,7 +92,8 @@ function step(name, status, detail = {}) {
 }
 
 async function jsonFetch(path, options = {}) {
-  const res = await fetch(`${API}${path}`, options);
+  const merged = { ...options, headers: { ...EXTRA_HEADERS, ...(options.headers || {}) } };
+  const res = await fetch(`${API}${path}`, merged);
   const text = await res.text();
   let body;
   try {
@@ -205,8 +219,15 @@ async function main() {
   report.job = { id: job.id, status: job.status, expiresAt: job.expiresAt };
   step('job:create', 'PASS', { note: `job ${job.id} status=${job.status}` });
 
-  // Upload directly to private Vercel Blob with the server-issued client token.
-  const { put } = await import('@vercel/blob/client');
+  // Upload with whatever strategy the backend chose: direct signed PUT (B2/S3),
+  // Vercel Blob client token, or the chunked worker endpoint.
+  let blobPut = null;
+  async function putBlob(...parts) {
+    if (!blobPut) {
+      ({ put: blobPut } = await import('@vercel/blob/client'));
+    }
+    return blobPut(...parts);
+  }
   const kinds = [
     ['photo', photo],
     ['video', video],
@@ -216,7 +237,7 @@ async function main() {
     const descriptor = job.uploads?.[kind];
     if (!descriptor) throw new Error(`no upload descriptor for ${kind}`);
     if (descriptor.strategy === 'vercel_blob_client') {
-      await put(descriptor.pathname, readFileSync(file.path), {
+      await putBlob(descriptor.pathname, readFileSync(file.path), {
         access: 'private',
         token: descriptor.clientToken,
         contentType: descriptor.contentType || file.mimeType,
