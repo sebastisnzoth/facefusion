@@ -89,6 +89,31 @@ Correcciones:
 4. `GET /api/diagnostics?token=$STUDIO_DIAG_TOKEN` ejecuta la prueba real de Redis y B2 desde
    dentro del deployment (necesario porque los valores `sensitive` no son legibles por API).
 
+## 2.a.2 Segunda causa: higiene de los valores pegados en Vercel
+
+La consulta autenticada al preview (diagnóstico real en runtime) devolvió:
+
+| Variable | Hallazgo |
+| --- | --- |
+| `S3_ENDPOINT` | `endpointSchemeOk=false`, `endpointLooksValid=false` (valor sin `https://` y/o con salto de línea) |
+| `S3_BUCKET` | `hasEdgeWhitespace=true`, `bucketNameValid=false` |
+| `S3_ACCESS_KEY_ID` | `hasEdgeWhitespace=true` |
+| `STUDIO_BACKEND_MODE` | correcto (`upstash_s3`) |
+
+Los valores son de tipo `sensitive`: no se pueden leer por API. Por eso el runtime ahora los
+**sanea de forma determinista y auditable** antes de validarlos, y publica qué hizo en
+`diagnostics.s3.sanitized` y `diagnostics.notices`:
+
+| Campo | Reparación |
+| --- | --- |
+| endpoint | trim, quitar comillas, quitar espacios internos, anteponer `https://` si falta, quedarse con el origen |
+| bucket | trim, quitar comillas, tomar el último segmento si pegaron una URL, minúsculas |
+| access key id / secret / region | trim y quitar comillas (nunca se pasan a minúsculas) |
+
+La validación sigue siendo estricta después del saneamiento (`https`, host con punto, regex de
+bucket, región vs endpoint). Si aun así algo no cuadra, `/api/health` lo dice con nombre y apellido
+(`S3_BUCKET_INVALID`, `S3_REGION_MISMATCH`, …) en vez de un `Error de backend` genérico.
+
 ## 2.b Verificación ya ejecutada (prueba de integración real, sin cuentas)
 
 `studio/scripts/test-upstash-s3-backend.mjs` (también `npm run test:backend`, y paso del
