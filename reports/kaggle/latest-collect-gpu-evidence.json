@@ -1,9 +1,9 @@
 {
   "operation": "collect-gpu-evidence",
   "branch": "arena/5f92beec-facefusion",
-  "startedAt": "2026-12-07T02:26:26Z",
-  "commit": "bdf018815e0086c79233eba3c5b22e34c722686e",
-  "runUrl": "https://github.com/sebastisnzoth/facefusion/actions/runs/47735577757",
+  "startedAt": "2026-12-07T02:31:38Z",
+  "commit": "de1c31fe06d366be35573e44cf88a984e106f26e",
+  "runUrl": "https://github.com/sebastisnzoth/facefusion/actions/runs/47736181001",
   "tokenPresent": true,
   "result": {
     "status": {
@@ -18,5 +18,5 @@
     "note": "La aceptacion GPU sigue en cola/ejecucion; reintentar mas tarde."
   },
   "outcome": "PASS",
-  "finishedAt": "2026-12-07T02:26:26Z"
+  "finishedAt": "2026-12-07T02:31:40Z"
 }
