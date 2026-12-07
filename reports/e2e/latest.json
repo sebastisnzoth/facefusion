@@ -1,20 +1,43 @@
 {
   "probe": "e2e-studio",
-  "startedAt": "2026-12-07T01:57:38.102Z",
+  "startedAt": "2026-12-07T02:00:14.911Z",
   "api": "https://dillingher-video-studio.vercel.app",
   "steps": [
     {
       "name": "health:initial",
       "status": "PASS",
-      "at": "2026-12-07T01:57:38.596Z",
+      "at": "2026-12-07T02:00:15.509Z",
       "note": "mode=vercel_blob workersOnline=0 queueDepth=0"
+    },
+    {
+      "name": "fixtures:audio",
+      "status": "PASS",
+      "at": "2026-12-07T02:00:15.928Z",
+      "note": "synthetic espeak-ng voice"
+    },
+    {
+      "name": "fixtures:build",
+      "status": "PASS",
+      "at": "2026-12-07T02:00:15.985Z",
+      "note": "video 3.00s, 854x480"
+    },
+    {
+      "name": "job:create",
+      "status": "FAIL",
+      "at": "2026-12-07T02:00:16.998Z",
+      "note": "HTTP 502",
+      "response": {
+        "code": "STORAGE_ERROR",
+        "status": "error",
+        "error": "Vercel Blob: This store has been suspended."
+      }
     }
   ],
   "job": null,
   "health": {
     "initial": {
       "service": "dillingher-ai-video-studio",
-      "timestamp": "2026-12-07T01:57:38.367Z",
+      "timestamp": "2026-12-07T02:00:15.212Z",
       "environment": "production",
       "mode": "vercel_blob",
       "pinRequired": false,
@@ -52,6 +75,19 @@
   },
   "video": null,
   "outcome": "FAIL",
-  "error": "Error: Command failed: ffmpeg -y -i /home/runner/work/facefusion/facefusion/tests/fixtures/.generated/speech.wav -t 3 -ar 16000 -ac 1 /home/runner/work/facefusion/facefusion/tests/fixtures/.generated/speech.wav\nffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers\n  built with gcc 15 (Ubuntu 15.2.0-13ubuntu3)\n  configuration: --prefix=/usr --extra-version=3ubuntu2 --toolchain=hardened --libdir=/usr/lib/x86_64-linux-gnu --incdir=/usr/include/x86_64-linux-gnu --arch=amd64 --enable-gpl --disable-stripping --disable-pocketsphinx --disable-libcaca --disable-libmfx --disable-omx --enable-gnutls --enable-libaom --enable-libass --enable-libbs2b --enable-libcdio --enable-libcodec2 --enable-libdav1d --enable-libflite --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libglslang --enable-libgme --enable-libgsm --enable-libharfbuzz --enable-libmp3lame --enable-libmysofa --enable-libopenjpeg --enable-libopenmpt --enable-libopus --enable-librubberband --enable-libshine --enable-libsnappy --enable-libsoxr --enable-libspeex --enable-libtheora --enable-libtwolame --enable-libvidstab --enable-libvorbis --enable-libvpx --enable-libwebp --enable-libx265 --enable-libxml2 --enable-libxvid --enable-libzimg --enable-openal --enable-opencl --enable-opengl --disable-sndio --enable-libvpl --enable-libdc1394 --enable-libdrm --enable-libiec61883 --enable-chromaprint --enable-frei0r --enable-ladspa --enable-libbluray --enable-libdvdnav --enable-libdvdread --enable-libjack --enable-libjxl --enable-libpulse --enable-librabbitmq --enable-librist --enable-libsrt --enable-libssh --enable-libsvtav1 --enable-libx264 --enable-libzmq --enable-libzvbi --enable-lv2 --enable-sdl2 --enable-libplacebo --enable-librav1e --enable-librsvg --enable-shared\n  libavutil      60.  8.100 / 60.  8.100\n  libavcodec     62. 11.100 / 62. 11.100\n  libavformat    62.  3.100 / 62.  3.100\n  libavdevice    62.  1.100 / 62.  1.100\n  libavfilter    11.  4.100 / 11.  4.100\n  libswscale      9.  1.100 /  9.  1.100\n  libswresample   6.  1.100 /  6.  1.100\n[aist#0:0/pcm_s16le @ 0x621cd4257f00] Guessed Channel Layout: mono\nInput #0, wav, from '/home/runner/work/facefusion/facefusion/tests/fixtures/.generated/speech.wav':\n  Duration: 00:00:04.44, bitrate: 352 kb/s\n  Stream #0:0: Audio: pcm_s16le ([1][0][0][0] / 0x0001), 22050 Hz, mono, s16, 352 kb/s\nOutput /home/runner/work/facefusion/facefusion/tests/fixtures/.generated/speech.wav same as Input #0 - exiting\nFFmpeg cannot edit existing files in-place.\nError opening output file /home/runner/work/facefusion/facefusion/tests/fixtures/.generated/speech.wav.\nError opening output files: Invalid argument\n\n    at genericNodeError (node:internal/errors:983:15)\n    at wrappedFn (node:internal/errors:537:14)\n    at checkExecSyncError (node:child_process:916:11)\n    at execFileSync (node:child_process:952:15)\n    at run (file:///home/runner/work/facefusion/facefusion/scripts/e2e_studio.mjs:54:10)\n    at buildFixtures (file:///home/runner/work/facefusion/facefusion/scripts/e2e_studio.mjs:129:5)\n    at main (file:///home/runner/work/facefusion/facefusion/scripts/e2e_studio.mjs:165:20)\n    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)",
-  "finishedAt": "2026-12-07T01:57:38.985Z"
+  "fixtures": {
+    "video": {
+      "duration": 3,
+      "width": 854,
+      "height": 480,
+      "codec": "h264"
+    },
+    "audio": {
+      "duration": 3,
+      "codec": "pcm_s16le",
+      "sampleRate": "16000"
+    }
+  },
+  "error": "Error: job creation failed: HTTP 502\n    at main (file:///home/runner/work/facefusion/facefusion/scripts/e2e_studio.mjs:201:11)\n    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)",
+  "finishedAt": "2026-12-07T02:00:16.998Z"
 }
