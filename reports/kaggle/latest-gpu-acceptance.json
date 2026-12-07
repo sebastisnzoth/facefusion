@@ -1,0 +1,22 @@
+{
+  "operation": "gpu-acceptance",
+  "branch": "arena/5f92beec-facefusion",
+  "startedAt": "2026-12-07T02:23:42Z",
+  "commit": "b562d4b87ea92c011b1b2cf2eafc13feb4b13011",
+  "runUrl": "https://github.com/sebastisnzoth/facefusion/actions/runs/47735284334",
+  "tokenPresent": true,
+  "result": {
+    "pushed": true,
+    "stdout": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nKernel version 1 successfully pushed.  Please check progress at https://www.kaggle.com/code/sebastianzoth/dillingher-gpu-aceptacion",
+    "stderr": "",
+    "stateAfterPush": {
+      "kernel": "sebastianzoth/dillingher-gpu-aceptacion",
+      "state": "QUEUED",
+      "exitCode": 0,
+      "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-gpu-aceptacion has status \"KernelWorkerStatus.QUEUED\""
+    },
+    "note": "QUEUED significa encolado real en Kaggle. La GPU T4 no se puede reservar por adelantado."
+  },
+  "outcome": "PASS",
+  "finishedAt": "2026-12-07T02:23:45Z"
+}
