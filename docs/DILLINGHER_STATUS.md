@@ -35,7 +35,8 @@ No hubo nada que "recuperar": se portó íntegro y se continuó desde ahí.
  "error":"Vercel Blob: This store has been suspended."}
 ```
 
-Evidencia: `reports/e2e/latest.json` (paso `job:create`, ejecución 47732317920 y posteriores).
+Evidencia: `reports/e2e/latest.json` (paso `job:create`), confirmado dos veces en producción:
+ejecución **47732317920** y re-verificación **47733744379** (`startedAt 2026-12-07T02:10:35Z`).
 El health **mentía**: `blobList()` sigue respondiendo en un store suspendido, así que se
 anunciaba `storageReady:true` con todas las escrituras rechazadas.
 
@@ -128,6 +129,8 @@ Modelos: open-weight locales. Runner gratuito. **USD 0**.
 | Worker Kaggle en GPU T4 con inferencia CUDA | **NOT TESTED** | requiere lo anterior |
 | Validación del `health` corregido en runtime | **NOT TESTED** | el preview queda tras SSO de Vercel (`public:false`) |
 | `ci` upstream (matriz macOS) | **FAIL (externo)** | `AnimMouse/setup-ffmpeg@v1` |
+| Regresión del bug de dataclass | **PASS** | `worker/tests/test_worker_unit.py::test_completed_job_reports_completado_and_records_evidence` (13/13 tests) |
+| `Dillingher Studio CI & Validation` (lint, typecheck, lógica de API, build, auditoría UI) | **PASS** | ejecuciones 47732877350 y 47733744326 |
 | Costos | **PASS** | USD 0: runner gratuito, modelos open-weight, plan Hobby |
 
 ---
@@ -153,11 +156,16 @@ puede leer ni escribir secretos (HTTP 403) y no debe exponer credenciales por ch
 Acción: en `sebastisnzoth/facefusion` → Settings → Secrets → Actions, agregar `KAGGLE_API_TOKEN`
 (mismo valor ya usado en `kaggle-cli`).
 
-Con eso, el puente ya implementado ejecuta sin más cambios:
+Con eso, el puente ya implementado (`Dillingher Kaggle bridge`) ejecuta sin más cambios:
 `status` → `prepare-models` → `validate-models` (publica dataset privado con hashes) →
 `run-worker` → `verify-worker`, con informes commiteados a la rama.
 
 ### B3 — Producción intacta (decisión deliberada)
+
+Se creó además un despliegue **preview** de esta rama (`dpl_Fg6pzXXy7VGapZdDpsUpc3MXVJVd`,
+rama `arena/5f92beec-facefusion`) para validar el código en entorno controlado sin tocar
+producción. El preview queda detrás del SSO de Vercel (`public:false`), por lo que no es
+sondeable sin token de protección de despliegues.
 
 La producción sigue en `8fb53c1`. La corrección de `health` y las del worker están en esta rama,
 validadas por typecheck, tests de lógica de API (5/5), tests unitarios del worker (12/12) y
