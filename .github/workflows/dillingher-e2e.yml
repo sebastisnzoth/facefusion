@@ -1,0 +1,114 @@
+name: Dillingher end-to-end probe
+
+# Runs the real studio contract against production with real files:
+# job creation -> private upload -> start -> polling -> download -> ffprobe.
+#
+# Trigger from any branch by pushing a request file:
+#   .dillingher/e2e/e2e-<timestamp>.txt     content: "<waitSeconds>" (optional)
+#
+# The probe never invents results: without an attached worker the report is
+# BLOCKED and says so, instead of pretending the render happened.
+
+on:
+  workflow_dispatch:
+    inputs:
+      wait_seconds:
+        description: Max seconds to wait for a worker to process the job
+        required: false
+        default: '120'
+  push:
+    branches: ['arena/5f92beec-facefusion']
+    paths:
+      - '.dillingher/e2e/*.txt'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dillingher-e2e
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      WAIT_SECONDS: '120'
+      STUDIO_API: https://dillingher-video-studio.vercel.app
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Resolve request
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          request=$(git diff --name-only HEAD~1 HEAD -- '.dillingher/e2e/*.txt' | tail -1)
+          if [ -z "$request" ]; then
+            echo "BRIDGE_SKIP=1" >> "$GITHUB_ENV"; exit 0
+          fi
+          echo "Request: $request -> $(cat "$request")"
+          wait=$(head -c 100 "$request" | tr -dc '0-9')
+          if [ -n "$wait" ]; then echo "WAIT_SECONDS=$wait" >> "$GITHUB_ENV"; fi
+
+      - name: Set up Node
+        if: ${{ env.BRIDGE_SKIP != '1' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install client dependencies and media tools
+        if: ${{ env.BRIDGE_SKIP != '1' }}
+        run: |
+          set -euo pipefail
+          ffmpeg -version | head -1
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq espeak-ng >/dev/null
+          npm install --no-audit --no-fund --silent @vercel/blob@^2.9.0
+
+      - name: Run end-to-end probe
+        if: ${{ env.BRIDGE_SKIP != '1' }}
+        id: probe
+        continue-on-error: true
+        run: node scripts/e2e_studio.mjs --api "$STUDIO_API" --wait "$WAIT_SECONDS" --out reports/e2e
+
+      - name: Commit evidence
+        if: ${{ always() && env.BRIDGE_SKIP != '1' }}
+        run: |
+          set -euo pipefail
+          git config user.name 'dillingher-e2e'
+          git config user.email 'e2e@dillingher.invalid'
+          mkdir -p reports/e2e
+          # Keep the repo light: never commit the rendered MP4, only its ffprobe evidence.
+          rm -f reports/e2e/*.mp4
+          git add -A reports/e2e
+          if git diff --cached --quiet; then
+            echo "No evidence to commit"; exit 0
+          fi
+          git commit -m "chore(e2e): studio probe evidence [skip ci]"
+          for attempt in 1 2 3 4 5; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then exit 0; fi
+            sleep 3
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          done
+          echo "Could not push evidence" >&2; exit 1
+
+      - name: Surface verdict
+        if: ${{ always() && env.BRIDGE_SKIP != '1' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib
+          path = pathlib.Path('reports/e2e/latest.json')
+          if not path.is_file():
+              raise SystemExit('no e2e report produced')
+          data = json.loads(path.read_text())
+          print('outcome:', data.get('outcome'))
+          for step in data.get('steps', []):
+              print(f"  {step['status']:8} {step['name']}: {step.get('note','')}")
+          if data.get('outcome') == 'FAIL':
+              raise SystemExit(1)
+          PY

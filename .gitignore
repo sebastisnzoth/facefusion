@@ -5,3 +5,8 @@ __pycache__
 .idea
 .jobs
 .vscode
+
+# e2e probe artifacts
+node_modules/
+tests/fixtures/.generated/
+reports/e2e/*.mp4
