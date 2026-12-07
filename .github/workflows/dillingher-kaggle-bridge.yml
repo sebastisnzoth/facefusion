@@ -1,0 +1,135 @@
+name: Dillingher Kaggle bridge
+
+# Operable bridge between GitHub Actions and the real Kaggle jobs.
+#
+# Every operation writes reports/kaggle/*.json and commits it back to the branch,
+# so results stay verifiable even when Actions logs are not retrievable.
+#
+# Operations: status | prepare-models | validate-models | save-worker | run-worker | verify-worker | e2e
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Kaggle operation
+        required: true
+        type: choice
+        options:
+          - status
+          - prepare-models
+          - validate-models
+          - save-worker
+          - run-worker
+          - verify-worker
+      force:
+        description: Force a new Kaggle version even if one is queued/running
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: ['arena/5f92beec-facefusion']
+    paths:
+      - '.dillingher/requests/**.txt'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dillingher-kaggle-bridge
+  cancel-in-progress: false
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BRIDGE_OPERATION: ${{ inputs.operation || 'status' }}
+      BRIDGE_FORCE: ${{ inputs.force && '1' || '0' }}
+      BRIDGE_BRANCH: ${{ github.ref_name }}
+      KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install official Kaggle CLI
+        run: |
+          python -m pip install --quiet 'kaggle>=1.6,<2' requests
+          python -c "import kaggle, sys; print('kaggle cli', getattr(kaggle, '__version__', 'unknown'))"
+
+      - name: Configure Kaggle credentials without printing them
+        run: |
+          set -euo pipefail
+          if [ -z "${KAGGLE_API_TOKEN:-}" ]; then
+            echo "KAGGLE_API_TOKEN secret is not available to this repository." >&2
+            mkdir -p reports/kaggle
+            printf '{"operation":"%s","outcome":"BLOCKED","error":"KAGGLE_API_TOKEN secret missing in this repository","startedAt":"%s"}\n' \
+              "$BRIDGE_OPERATION" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "reports/kaggle/latest-$BRIDGE_OPERATION.json"
+            exit 46
+          fi
+          install -d -m 700 "$HOME/.kaggle"
+          umask 077
+          printf '%s' "$KAGGLE_API_TOKEN" > "$HOME/.kaggle/access_token"
+          chmod 600 "$HOME/.kaggle/access_token"
+          # Fail fast if the token cannot authenticate, without echoing it.
+          python - <<'PY'
+          import os, pathlib, urllib.request, urllib.error
+          token = pathlib.Path.home().joinpath('.kaggle/access_token').read_text().strip()
+          req = urllib.request.Request('https://www.kaggle.com/api/v1/kernels/list?pageSize=1',
+                                       headers={'Authorization': f'Bearer {token}'})
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  print('Kaggle auth OK, HTTP', resp.status)
+          except urllib.error.HTTPError as exc:
+              print('Kaggle auth HTTP', exc.code)
+              raise SystemExit(f'Auth rejected: {exc.code}')
+          except Exception as exc:
+              print('Kaggle auth network error:', type(exc).__name__)
+              raise SystemExit(1)
+          PY
+
+      - name: Run bridge operation
+        id: bridge
+        continue-on-error: true
+        run: python .github/dillingher/bridge.py "$BRIDGE_OPERATION"
+
+      - name: Show report
+        if: always()
+        run: |
+          set -euo pipefail
+          ls -la reports/kaggle || true
+          f="reports/kaggle/latest-${BRIDGE_OPERATION}.json"
+          [ -f "$f" ] && cat "$f" || echo "no report produced"
+
+      - name: Commit report back to branch
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name 'dillingher-bridge'
+          git config user.email 'bridge@dillingher.invalid'
+          git add -A reports/kaggle
+          if git diff --cached --quiet; then
+            echo "No report changes to commit"; exit 0
+          fi
+          git commit -m "chore(bridge): ${BRIDGE_OPERATION} report [skip ci]"
+          for attempt in 1 2 3 4 5; do
+            if git push origin "HEAD:${BRIDGE_BRANCH}"; then
+              echo "Report pushed on attempt ${attempt}"; exit 0
+            fi
+            sleep 3
+            git pull --rebase --autostash origin "${BRIDGE_BRANCH}" || true
+          done
+          echo "Could not push report after retries" >&2
+          exit 1
+
+      - name: Refuse silent success
+        if: steps.bridge.outcome == 'failure'
+        run: |
+          echo "Bridge operation ${BRIDGE_OPERATION} failed: see reports/kaggle/latest-${BRIDGE_OPERATION}.json" >&2
+          exit 1

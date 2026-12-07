@@ -1,0 +1,104 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-display: 'Space Grotesk', 'Inter', sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    color-scheme: dark;
+  }
+
+  html,
+  body {
+    background-color: #08090c;
+    color: #f3f4f6;
+    font-family: var(--font-sans);
+    overflow-x: hidden;
+  }
+
+  /* Custom subtle range slider for studio control rack */
+  input[type='range'].studio-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    background: transparent;
+    cursor: pointer;
+    height: 1.25rem;
+  }
+
+  input[type='range'].studio-slider::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 9999px;
+    background: #232735;
+  }
+
+  input[type='range'].studio-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: #e5a93c;
+    border: 2px solid #0b0d12;
+    margin-top: -5px;
+    box-shadow: 0 0 0 1px rgba(229, 169, 60, 0.45);
+    transition: transform 0.12s ease;
+  }
+
+  input[type='range'].studio-slider::-webkit-slider-thumb:hover {
+    transform: scale(1.15);
+  }
+
+  input[type='range'].studio-slider::-moz-range-track {
+    height: 4px;
+    border-radius: 9999px;
+    background: #232735;
+  }
+
+  input[type='range'].studio-slider::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: #e5a93c;
+    border: 2px solid #0b0d12;
+    box-shadow: 0 0 0 1px rgba(229, 169, 60, 0.45);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-grid-bg {
+  background-image:
+    radial-gradient(circle at 18% 0%, rgba(229, 169, 60, 0.06), transparent 42%),
+    radial-gradient(circle at 86% 12%, rgba(255, 255, 255, 0.025), transparent 36%);
+}
+
+.monitor-checker {
+  background-color: #050608;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+
+/* Slim dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #0b0d12;
+}
+::-webkit-scrollbar-thumb {
+  background: #262b38;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #3a4154;
+}

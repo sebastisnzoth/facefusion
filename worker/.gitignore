@@ -1,0 +1,13 @@
+.tmp/
+*.db
+*.db-journal
+*.db-wal
+*.mp4
+*.wav
+*.mp3
+*.jpg
+*.jpeg
+*.png
+*.webp
+__pycache__/
+.pytest_cache/
