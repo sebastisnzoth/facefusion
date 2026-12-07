@@ -63,17 +63,36 @@ jobs:
       - name: Install client dependencies and media tools
         if: ${{ env.BRIDGE_SKIP != '1' }}
         run: |
-          set -euo pipefail
-          ffmpeg -version | head -1
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq espeak-ng >/dev/null
-          npm install --no-audit --no-fund --silent @vercel/blob@^2.9.0
+          set -uo pipefail
+          {
+            for tool in node npm ffmpeg ffprobe sudo; do
+              printf '%s=%s\n' "$tool" "$(command -v "$tool" || echo MISSING)"
+            done
+            node --version
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg || echo 'ffmpeg install failed'
+            fi
+            sudo apt-get install -y -qq espeak-ng || echo 'espeak-ng install skipped'
+            npm install --no-audit --no-fund @vercel/blob@^2.9.0
+            node -e "import('@vercel/blob/client').then(m=>console.log('blob client ok', typeof m.put))"
+          } > /tmp/setup.log 2>&1
+          rc=$?
+          cat /tmp/setup.log
+          if [ $rc -ne 0 ]; then
+            bash .github/dillingher/annotate.sh /tmp/setup.log "setup" 10
+            exit $rc
+          fi
 
       - name: Run end-to-end probe
         if: ${{ env.BRIDGE_SKIP != '1' }}
         id: probe
         continue-on-error: true
-        run: node scripts/e2e_studio.mjs --api "$STUDIO_API" --wait "$WAIT_SECONDS" --out reports/e2e
+        run: |
+          set -uo pipefail
+          node scripts/e2e_studio.mjs --api "$STUDIO_API" --wait "$WAIT_SECONDS" --out reports/e2e 2>&1 | tee /tmp/probe.log
+          rc=${PIPESTATUS[0]}
+          bash .github/dillingher/annotate.sh /tmp/probe.log "e2e-probe" 12
+          exit $rc
 
       - name: Commit evidence
         if: ${{ always() && env.BRIDGE_SKIP != '1' }}
