@@ -101,7 +101,7 @@ export function Header({
           <button
             type="button"
             onClick={onRefreshHealth}
-            title="Consultar estado real del motor (/api/health)"
+            title={statusInfo.title ?? 'Consultar estado real del motor (/api/health)'}
             className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium transition-colors ${statusInfo.classes}`}
           >
             <span className={`h-2 w-2 rounded-full ${statusInfo.dot}`} />
@@ -194,7 +194,10 @@ function MobileNavButton({
   );
 }
 
-function getEngineBadge(health: HealthResponse | null, loading: boolean) {
+function getEngineBadge(
+  health: HealthResponse | null,
+  loading: boolean,
+): { label: string; dot: string; classes: string; title?: string } {
   if (!health && loading) {
     return {
       label: 'Verificando motor...',
@@ -231,10 +234,19 @@ function getEngineBadge(health: HealthResponse | null, loading: boolean) {
     };
   }
   if (health.engineStatus === 'error') {
+    const issue = health.diagnostics?.issues?.[0];
+    const label = issue
+      ? `Backend: ${issue.code}`
+      : health.mode === 'unconfigured'
+        ? 'Backend sin configurar'
+        : 'Error de backend';
     return {
-      label: 'Error de backend',
+      label,
       dot: 'bg-red-500',
       classes: 'border-red-500/30 bg-red-500/10 text-red-300',
+      title: issue
+        ? `${issue.message}${issue.missing?.length ? ` Faltan: ${issue.missing.join(', ')}.` : ''}`
+        : undefined,
     };
   }
   return {

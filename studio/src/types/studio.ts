@@ -137,6 +137,12 @@ export interface HealthResponse {
     vercelProxyMaxMb: number;
     chunkSizeMb?: number;
   };
+  diagnostics?: {
+    override: string | null;
+    issues: Array<{ code: string; message: string; missing?: string[] }>;
+    blobFallbackInUse: boolean;
+    s3?: { complete: boolean; partial: boolean };
+  };
   safetyControls: {
     facefusionContentAnalyserIntact: boolean;
     privateTemporaryStorage: boolean;

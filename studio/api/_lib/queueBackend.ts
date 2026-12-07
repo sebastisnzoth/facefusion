@@ -21,7 +21,7 @@ import {
   type ServerConfig,
 } from './config';
 import { validateMagicBytes } from './magicBytes';
-import { createS3PresignedUrl, deleteS3Objects, readS3ObjectRange } from './s3SigV4';
+import { createS3PresignedUrl, deleteS3Objects, probeS3RoundTrip, readS3ObjectRange } from './s3SigV4';
 import {
   generateJobId,
   generateJobToken,
@@ -553,6 +553,12 @@ export async function checkQuota(config: ServerConfig, incomingBytes: number): P
 export async function probeBlobWritable(
   config: ServerConfig,
 ): Promise<{ ok: boolean; error?: string }> {
+  if (config.mode === 'upstash_s3' && config.s3) {
+    const probe = await probeS3RoundTrip(config.s3, '_studio/health');
+    return probe.ok
+      ? { ok: true }
+      : { ok: false, error: probe.error ?? `Falló un paso del round-trip: ${JSON.stringify(probe.steps)}` };
+  }
   if (!config.blobToken) {
     return { ok: false, error: 'BLOB_READ_WRITE_TOKEN no está configurado.' };
   }

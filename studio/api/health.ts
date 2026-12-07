@@ -57,7 +57,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // failed with 502. Probe a real write (cached for 60s to stay polite).
     let storageWritable = q.storageReady;
     let storageError: string | undefined;
-    if (q.storageReady && (config.mode === 'vercel_blob' || config.mode === 'upstash_blob')) {
+    if (
+      q.storageReady &&
+      (config.mode === 'vercel_blob' || config.mode === 'upstash_blob' || config.mode === 'upstash_s3')
+    ) {
       const cached = writeProbeCache;
       if (cached && Date.now() - cached.at < 60_000) {
         storageWritable = cached.ok;
@@ -77,6 +80,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       );
     }
     if (!q.storageReady && q.error) blockers.push(q.error);
+    for (const issue of config.diagnostics.issues) {
+      blockers.push(`${issue.code}: ${issue.message}${issue.missing?.length ? ` Faltan: ${issue.missing.join(', ')}.` : ''}`);
+    }
     if (!config.workerToken) {
       blockers.push(
         'Falta configurar STUDIO_WORKER_TOKEN en Vercel para autenticar workers externos en /api/worker/*.',
@@ -95,6 +101,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       queueReady: q.queueReady,
       queueDepth: q.queueDepth,
       quotaPolicy: config.quotas,
+      diagnostics: config.diagnostics,
       workersOnline: q.workersOnline,
       workers: q.workers,
       engineStatus:
@@ -216,7 +223,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     workersOnline: 0,
     workers: [],
     engineStatus: 'unconfigured',
+    diagnostics: config.diagnostics,
     blockers: [
+      ...config.diagnostics.issues.map(
+        (issue) => `${issue.code}: ${issue.message}${issue.missing?.length ? ` Faltan: ${issue.missing.join(', ')}.` : ''}`,
+      ),
       'No hay almacenamiento privado externo ni worker FaceFusion configurado en las variables de entorno de Vercel (los proyectos Supabase existentes no se modifican).',
       'Opción 1 (1 clic en Vercel Hobby, USD 0, sin tarjeta): habilitá Vercel Blob Private (BLOB_READ_WRITE_TOKEN) + STUDIO_WORKER_TOKEN y ejecutá worker/pull_worker.py en Kaggle T4 x2 o PC local.',
       'Opción 2 (USD 0, sin tarjeta, 10 GB): configurá Upstash Redis (UPSTASH_REDIS_REST_URL/TOKEN) + Backblaze B2 (S3_*) + STUDIO_WORKER_TOKEN y ejecutá worker/pull_worker.py.',

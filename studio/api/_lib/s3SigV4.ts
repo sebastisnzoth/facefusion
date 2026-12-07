@@ -166,3 +166,76 @@ export async function deleteS3Objects(s3: S3Config, keys: string[]): Promise<num
   }
   return deleted;
 }
+
+
+/**
+ * Real round-trip against the private bucket: presigned PUT, presigned GET, sha256
+ * comparison, presigned DELETE and a final GET that must fail. Returns each step so
+ * the caller can prove storage works instead of trusting a single HTTP status.
+ */
+export async function probeS3RoundTrip(
+  s3: S3Config,
+  keyPrefix: string,
+): Promise<{
+  ok: boolean;
+  steps: Record<string, { ok: boolean; detail?: string }>;
+  bytes: number;
+  error?: string;
+}> {
+  const crypto = await import('node:crypto');
+  const steps: Record<string, { ok: boolean; detail?: string }> = {};
+  const key = `${keyPrefix}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.bin`;
+  const payload = crypto.randomBytes(32);
+  const payloadSha = crypto.createHash('sha256').update(payload).digest('hex');
+
+  try {
+    const putUrl = createS3PresignedUrl(s3, {
+      method: 'PUT',
+      key,
+      expiresInSec: 120,
+      contentType: 'application/octet-stream',
+    });
+    const put = await fetch(putUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: payload,
+    });
+    steps.put = { ok: put.ok, detail: `HTTP ${put.status}` };
+    if (!put.ok) {
+      const text = await put.text().catch(() => '');
+      return { ok: false, steps, bytes: 0, error: `PUT falló: HTTP ${put.status} ${text.slice(0, 200)}` };
+    }
+
+    const getUrl = createS3PresignedUrl(s3, { method: 'GET', key, expiresInSec: 120 });
+    const get = await fetch(getUrl);
+    const body = Buffer.from(await get.arrayBuffer());
+    const gotSha = crypto.createHash('sha256').update(body).digest('hex');
+    steps.get = {
+      ok: get.ok && gotSha === payloadSha,
+      detail: `HTTP ${get.status}, sha256 ${gotSha === payloadSha ? 'coincide' : 'NO coincide'}, ${body.length} B`,
+    };
+    if (!steps.get.ok) {
+      return { ok: false, steps, bytes: body.length, error: 'La descarga firmada no devolvió el contenido esperado.' };
+    }
+
+    const delUrl = createS3PresignedUrl(s3, { method: 'DELETE', key, expiresInSec: 120 });
+    const del = await fetch(delUrl, { method: 'DELETE' });
+    steps.delete = { ok: del.ok || del.status === 204, detail: `HTTP ${del.status}` };
+
+    const after = await fetch(getUrl);
+    steps.gone = { ok: after.status === 404 || after.status === 403, detail: `HTTP ${after.status}` };
+
+    return {
+      ok: steps.put.ok && steps.get.ok && steps.delete.ok && steps.gone.ok,
+      steps,
+      bytes: body.length,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      steps,
+      bytes: 0,
+      error: err instanceof Error ? `${err.name}: ${err.message}` : 'Error desconocido en la prueba de almacenamiento.',
+    };
+  }
+}
