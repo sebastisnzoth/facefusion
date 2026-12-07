@@ -1,0 +1,177 @@
+name: Dillingher engine acceptance
+
+# Real, verifiable engine proof at USD 0 with no repository secrets:
+#   * untouched FaceFusion 3.9.2 CPU runtime (install.py)
+#   * real face swap (ghost_2_256) + real lip sync (edtalk_256 + uvr_mdxnet)
+#   * real FFmpeg H.264/AAC export, authenticated MP4 download, ffprobe validation
+#   * safety (content_analyser CRC) and privacy (401/422, 0700 dir, temp purge) checks
+#
+# Fixtures are FaceFusion's own official public example assets: no personal data.
+# Evidence (report + ffprobe + thumbnail + the rendered MP4 when small) is committed
+# back to the branch, because Actions logs are not reachable from this environment.
+#
+# Trigger from any branch:  push .dillingher/engine/run-<timestamp>.txt
+#   content: "<clipSeconds> [resolution]" e.g. "3 480p"
+
+on:
+  workflow_dispatch:
+    inputs:
+      clip_seconds:
+        description: Clip duration in seconds
+        required: false
+        default: '3'
+      resolution:
+        description: 480p | 720p
+        required: false
+        default: '480p'
+  push:
+    branches: ['arena/5f92beec-facefusion']
+    paths:
+      - '.dillingher/engine/*.txt'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dillingher-engine-acceptance
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CLIP_SECONDS: '3'
+      RESOLUTION: '480p'
+      OUT_DIR: reports/engine-acceptance
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Resolve request
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          request=$(git diff --name-only HEAD~1 HEAD -- '.dillingher/engine/*.txt' | tail -1)
+          if [ -z "$request" ]; then echo "ENGINE_SKIP=1" >> "$GITHUB_ENV"; exit 0; fi
+          echo "Request: $request -> $(cat "$request")"
+          clip=$(awk '{print $1}' "$request" | tr -dc '0-9')
+          res=$(awk '{print $2}' "$request" | tr -dc 'a-z0-9')
+          if [ -n "$clip" ]; then echo "CLIP_SECONDS=$clip" >> "$GITHUB_ENV"; fi
+          if [ -n "$res" ]; then echo "RESOLUTION=$res" >> "$GITHUB_ENV"; fi
+
+      - name: Set up Python
+        if: ${{ env.ENGINE_SKIP != '1' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg and curl
+        if: ${{ env.ENGINE_SKIP != '1' }}
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y ffmpeg curl
+
+      - name: Install FaceFusion CPU runtime (untouched install.py)
+        if: ${{ env.ENGINE_SKIP != '1' }}
+        run: |
+          set -uo pipefail
+          {
+            ffmpeg -version | head -1
+            python install.py default --skip-conda
+          } > /tmp/install.log 2>&1
+          rc=$?
+          tail -20 /tmp/install.log
+          if [ $rc -ne 0 ]; then
+            bash .github/dillingher/annotate.sh /tmp/install.log "facefusion-install" 10
+            exit $rc
+          fi
+
+      - name: Record CPU runtime facts
+        if: ${{ env.ENGINE_SKIP != '1' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+          {
+            echo "cpu: $(nproc) cores"
+            echo "python: $(python -V 2>&1)"
+            echo "ffmpeg: $(ffmpeg -version | head -1)"
+            echo "onnxruntime: $(python -c 'import onnxruntime as o; print(o.__version__, o.get_available_providers())')"
+            echo "content_analyser_crc: $(python -c 'from worker.facefusion_runner import verify_content_analyser_integrity as v; print(v())')"
+          } | tee "$OUT_DIR/runtime.txt"
+
+      - name: Run real 11-point acceptance (real MP4)
+        if: ${{ env.ENGINE_SKIP != '1' }}
+        id: acceptance
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p "$OUT_DIR"
+          python worker/acceptance_test.py \
+            --out-dir "$OUT_DIR" \
+            --clip-seconds "$CLIP_SECONDS" \
+            --resolution "$RESOLUTION" \
+            --aspect-ratio 16:9 \
+            --timeout-seconds 4200 2>&1 | tee /tmp/acceptance.log
+          rc=${PIPESTATUS[0]}
+          bash .github/dillingher/annotate.sh /tmp/acceptance.log "engine-acceptance" 12
+          exit $rc
+
+      - name: Collect media evidence (ffprobe + frame thumbnail)
+        if: ${{ always() && env.ENGINE_SKIP != '1' }}
+        run: |
+          set -uo pipefail
+          mp4=$(ls -1 "$OUT_DIR"/*.mp4 2>/dev/null | head -1 || true)
+          if [ -z "$mp4" ]; then echo "no MP4 produced"; exit 0; fi
+          echo "MP4: $mp4 ($(stat -c%s "$mp4") bytes)"
+          ffprobe -v error -show_format -show_streams -of json "$mp4" > "$OUT_DIR/ffprobe.json" 2>&1 || true
+          ffmpeg -y -v error -ss 1 -i "$mp4" -frames:v 1 -vf scale=480:-2 "$OUT_DIR/frame.jpg" || true
+          sha256sum "$mp4" > "$OUT_DIR/mp4.sha256" || true
+          ls -lh "$OUT_DIR"
+
+      - name: Commit evidence to branch
+        if: ${{ always() && env.ENGINE_SKIP != '1' }}
+        run: |
+          set -uo pipefail
+          git config user.name 'dillingher-engine-ci'
+          git config user.email 'engine-ci@dillingher.invalid'
+          # Keep the repo light: only commit the MP4 when it is small evidence (< 8 MB).
+          for f in "$OUT_DIR"/*.mp4; do
+            [ -f "$f" ] || continue
+            size=$(stat -c%s "$f")
+            if [ "$size" -gt 8388608 ]; then rm -f "$f"; echo "dropped large mp4 ($size bytes), ffprobe evidence kept"; fi
+          done
+          rm -f "$OUT_DIR"/*.mp4.tmp
+          git add -A "$OUT_DIR"
+          if git diff --cached --quiet; then echo "no evidence to commit"; exit 0; fi
+          git commit -m "chore(engine): acceptance evidence [skip ci]"
+          for attempt in 1 2 3 4 5; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then exit 0; fi
+            sleep 3
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+          done
+          echo "could not push evidence" >&2; exit 1
+
+      - name: Verdict
+        if: ${{ always() && env.ENGINE_SKIP != '1' }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import json, pathlib, sys
+          report = pathlib.Path('reports/engine-acceptance/acceptance-report.json')
+          if not report.is_file():
+              print('::error title=acceptance::no acceptance-report.json produced')
+              sys.exit(1)
+          data = json.loads(report.read_text())
+          print('allPassed:', data.get('allPassed'))
+          for test in data.get('tests', []):
+              print(f"  {'PASS' if test['passed'] else 'FAIL'} #{test['id']:02d} {test['name']}: {test['detail'][:200]}")
+          out = data.get('outputVideo') or {}
+          print('output:', {k: out.get(k) for k in ('sizeBytes', 'width', 'height', 'durationSec', 'videoCodec', 'audioCodec', 'sha256')})
+          print('observedStates:', ' -> '.join(data.get('observedStates') or []))
+          if not data.get('allPassed'):
+              print('::error title=acceptance::one or more acceptance points failed')
+              sys.exit(1)
+          PY
