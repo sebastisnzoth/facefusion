@@ -45,6 +45,8 @@ MODEL_DATASET = f'{OWNER}/dillingher-model-cache'
 
 PREP_NOTEBOOK = 'Dillingher_Preparar_Modelos.ipynb'
 WORKER_NOTEBOOK = 'Dillingher_Kaggle_Worker.ipynb'
+GPU_KERNEL = f'{OWNER}/dillingher-gpu-aceptacion'
+GPU_NOTEBOOK = 'Dillingher_Kaggle_GPU_Acceptance.ipynb'
 
 RUNNING_STATES = {'QUEUED', 'RUNNING'}
 STATUS_RE = re.compile(r'KernelWorkerStatus\.([A-Z_]+)')
@@ -93,7 +95,14 @@ def kernel_status(slug: str) -> dict:
 
 def kernel_files(slug: str) -> list:
     proc = kaggle('kernels', 'files', slug, check=False, timeout=180)
-    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    lines = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        # Drop CLI noise (outdated-version warnings, separators) so only real file
+        # names are reported as outputs.
+        if not line or line.lower().startswith(('warning', 'traceback')) or set(line) <= {'-', ' '}:
+            continue
+        lines.append(line)
     return lines[:80]
 
 
@@ -338,6 +347,88 @@ def op_verify_worker(branch: str) -> dict:
     return result
 
 
+
+def op_gpu_acceptance(branch: str, force: bool = False) -> dict:
+    """Run the real 11-point acceptance on a Kaggle T4 (no Vercel storage involved)."""
+    current = kernel_status(GPU_KERNEL)
+    if current['state'] in RUNNING_STATES and not force:
+        return {
+            'skipped': True,
+            'reason': f'La aceptacion GPU ya esta {current["state"]}; no se duplica la ejecucion.',
+            'kernel': current,
+        }
+    workdir = patch_notebook(GPU_NOTEBOOK, branch)
+    kernel_metadata(workdir, GPU_KERNEL, GPU_NOTEBOOK, 'Dillingher GPU Aceptacion', gpu=True, sources=[])
+    proc = kaggle('kernels', 'push', '-p', str(workdir), '--accelerator', 'NvidiaTeslaT4', check=False, timeout=900)
+    return {
+        'pushed': proc.returncode == 0,
+        'stdout': (proc.stdout or '').strip()[:1500],
+        'stderr': (proc.stderr or '').strip()[:1500],
+        'stateAfterPush': kernel_status(GPU_KERNEL),
+        'note': 'QUEUED significa encolado real en Kaggle. La GPU T4 no se puede reservar por adelantado.',
+    }
+
+
+def op_collect_gpu_evidence(branch: str) -> dict:
+    """Collect the GPU acceptance output (report, MP4, ffprobe) into the repository."""
+    st = kernel_status(GPU_KERNEL)
+    result: dict = {'status': st, 'files': kernel_files(GPU_KERNEL), 'collected': None}
+    if st['state'] in RUNNING_STATES:
+        result['outcome'] = 'RUNNING'
+        result['note'] = 'La aceptacion GPU sigue en cola/ejecucion; reintentar mas tarde.'
+        return result
+    if st['state'] != 'COMPLETE':
+        result['note'] = f'La ultima version no esta COMPLETE (estado real: {st["state"]}).'
+        return result
+
+    outdir = Path(tempfile.mkdtemp(prefix='dillingher-gpu-output-'))
+    kaggle('kernels', 'output', GPU_KERNEL, '-p', str(outdir), check=False, timeout=2400)
+
+    target = REPO_ROOT / 'reports' / 'gpu-acceptance'
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+
+    report_file = next(outdir.rglob('acceptance-report.json'), None)
+    collected = {'report': None, 'video': None, 'skippedLargeVideos': []}
+    if report_file is None:
+        result['note'] = 'La salida no contiene acceptance-report.json.'
+        return result
+
+    data = json.loads(report_file.read_text(encoding='utf-8'))
+    shutil.copy2(report_file, target / 'acceptance-report.json')
+    collected['allPassed'] = bool(data.get('allPassed'))
+    collected['observedStates'] = data.get('observedStates')
+    collected['elapsedSec'] = data.get('elapsedSec')
+    collected['outputVideo'] = data.get('outputVideo')
+
+    for runtime in outdir.rglob('runtime.txt'):
+        shutil.copy2(runtime, target / 'runtime.txt')
+        break
+
+    for mp4 in sorted(outdir.rglob('*.mp4')):
+        size = mp4.stat().st_size
+        if size > 8 * 1024 * 1024:
+            collected['skippedLargeVideos'].append({'name': mp4.name, 'size': size})
+            continue
+        shutil.copy2(mp4, target / mp4.name)
+        collected['video'] = {'name': mp4.name, 'size': size}
+        break
+
+    collected_files = []
+    import hashlib
+    for path in sorted(target.iterdir()):
+        collected_files.append({
+            'file': path.name,
+            'size': path.stat().st_size,
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None,
+        })
+    collected['files'] = collected_files
+    result['collected'] = collected
+    result['outcome'] = 'PASS' if collected.get('allPassed') else 'FAIL'
+    return result
+
+
 OPERATIONS = {
     'status': op_status,
     'prepare-models': op_prepare_models,
@@ -345,6 +436,8 @@ OPERATIONS = {
     'save-worker': op_save_worker,
     'run-worker': op_run_worker,
     'verify-worker': op_verify_worker,
+    'gpu-acceptance': op_gpu_acceptance,
+    'collect-gpu-evidence': op_collect_gpu_evidence,
 }
 
 
@@ -368,7 +461,7 @@ def main(argv: list[str]) -> int:
         handler = OPERATIONS.get(operation)
         if handler is None:
             raise BridgeError(f'Operacion desconocida: {operation}. Opciones: {", ".join(OPERATIONS)}')
-        if operation in {'prepare-models', 'run-worker'}:
+        if operation in {'prepare-models', 'run-worker', 'gpu-acceptance'}:
             report['result'] = handler(branch, force=force)
         else:
             report['result'] = handler(branch)

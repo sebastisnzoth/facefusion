@@ -24,6 +24,8 @@ on:
           - save-worker
           - run-worker
           - verify-worker
+          - gpu-acceptance
+          - collect-gpu-evidence
       force:
         description: Force a new Kaggle version even if one is queued/running
         required: false
@@ -73,7 +75,7 @@ jobs:
           op=$(printf '%s' "$content" | awk '{print $1}')
           flag=$(printf '%s' "$content" | awk '{print $2}')
           case "$op" in
-            status|prepare-models|validate-models|save-worker|run-worker|verify-worker|e2e) ;;
+            status|prepare-models|validate-models|save-worker|run-worker|verify-worker|gpu-acceptance|collect-gpu-evidence) ;;
             *) echo "Unknown operation in request: $op" >&2; exit 45 ;;
           esac
           echo "BRIDGE_OPERATION=$op" >> "$GITHUB_ENV"

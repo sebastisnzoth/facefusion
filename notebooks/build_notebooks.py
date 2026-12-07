@@ -301,6 +301,100 @@ def notebook(cells: list) -> dict:
 	}
 
 
+
+GPU_SETUP = f'''import os, subprocess, sys, time
+from pathlib import Path
+
+branch = '{BRANCH}'
+base = Path('/kaggle/working')
+repo = base / 'facefusion'
+deps = base / 'dillingher_deps'
+out_dir = base / 'dillingher_engine_evidence'
+out_dir.mkdir(parents=True, exist_ok=True)
+
+
+def run(args, **kw):
+    print('etapa:', str(args[0]), flush=True)
+    return subprocess.run(args, check=True, **kw)
+
+
+gpu = subprocess.run(['nvidia-smi'], capture_output=True, text=True)
+print(gpu.stdout or gpu.stderr, flush=True)
+if gpu.returncode != 0:
+    raise RuntimeError('GPU no disponible: activar acelerador T4 en Kaggle antes de continuar')
+
+if not repo.exists():
+    run(['git', 'clone', '--depth', '1', '-b', branch, 'https://github.com/sebastisnzoth/facefusion.git', str(repo)])
+else:
+    run(['git', 'pull', '--ff-only', 'origin', branch], cwd=repo)
+head = subprocess.run(['git', 'log', '-1', '--oneline'], cwd=repo, capture_output=True, text=True).stdout.strip()
+print('commit:', head, flush=True)
+
+requirements = [x.strip() for x in (repo / 'requirements.txt').read_text().splitlines()
+                if x.strip() and not x.strip().startswith('#') and not x.strip().lower().startswith('onnxruntime')]
+deps.mkdir(exist_ok=True)
+env = os.environ.copy()
+env['PYTHONPATH'] = str(deps)
+env['OMP_NUM_THREADS'] = '1'
+env['OPENBLAS_NUM_THREADS'] = '1'
+if not (deps / '.ready').exists():
+    run([sys.executable, '-m', 'pip', 'install', '--target', str(deps), '--no-cache-dir',
+         '--quiet', *requirements, 'onnxruntime-gpu==1.24.4'])
+    (deps / '.ready').touch()
+env['LD_LIBRARY_PATH'] = ':'.join(
+    [str(p) for folder in __import__('site').getsitepackages() for p in Path(folder).glob('nvidia/*/lib')]
+    + [str(p) for p in deps.glob('nvidia/*/lib')]
+    + [env.get('LD_LIBRARY_PATH', '')]
+)
+env['STUDIO_EXECUTION_PROVIDER'] = 'cuda'
+run([sys.executable, '-c', 'import cv2, scipy, onnxruntime; print("DEPENDENCIAS OK")'], env=env, cwd=repo)
+'''
+
+GPU_ACC = '''import json, subprocess, sys
+from pathlib import Path
+
+report_path = out_dir / 'acceptance-report.json'
+if report_path.exists():
+    report_path.unlink()
+
+# Real 11-point acceptance on the actual T4 GPU: FaceFusion runs with
+# --execution-providers cuda, exports a real H.264/AAC MP4 and downloads it
+# through the authenticated worker API. No Vercel storage is involved.
+run([sys.executable, '-u', 'worker/acceptance_test.py',
+     '--out-dir', str(out_dir), '--clip-seconds', '3', '--resolution', '480p',
+     '--aspect-ratio', '16:9', '--timeout-seconds', '3000'], env=env, cwd=repo)
+
+data = json.loads(report_path.read_text(encoding='utf-8'))
+print('allPassed:', data['allPassed'], flush=True)
+print('estados:', ' -> '.join(data.get('observedStates') or []), flush=True)
+print('output:', json.dumps(data.get('outputVideo')), flush=True)
+print('elapsedSec:', data.get('elapsedSec'), flush=True)
+(out_dir / 'runtime.txt').write_text(
+    'gpu: ' + subprocess.run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'],
+                             capture_output=True, text=True).stdout.strip() + chr(10) +
+    'onnxruntime: ' + subprocess.run([sys.executable, '-c',
+        'import onnxruntime as o; print(o.__version__, o.get_available_providers())'],
+        capture_output=True, text=True, env=env).stdout.strip() + chr(10),
+    encoding='utf-8')
+assert data['allPassed'], 'La aceptación en GPU no pasó todos los puntos'
+print('EVIDENCIA GPU LISTA:', out_dir, flush=True)
+'''
+
+GPU_NOTEBOOK = notebook([
+	('md', """# DILLINGHER — Aceptación real en GPU (Kaggle T4)
+
+Prueba el **motor completo en GPU**: detección facial, reemplazo facial (`ghost_2_256`),
+sincronización labial (`edtalk_256` + `uvr_mdxnet`), exportación FFmpeg H.264/AAC, descarga
+autenticada y limpieza de temporales — ejecutando `worker/acceptance_test.py` con
+`STUDIO_EXECUTION_PROVIDER=cuda`.
+
+No interviene Vercel Blob: el servidor de worker se levanta dentro de la sesión de Kaggle.
+Usa únicamente assets públicos oficiales de FaceFusion (sin datos personales)."""),
+	('code', GPU_SETUP),
+	('code', GPU_ACC),
+])
+
+
 PREP_NOTEBOOK = notebook([
 	('md', """# DILLINGHER — Preparar modelos (CPU)
 
@@ -347,9 +441,12 @@ def main() -> None:
 		json.dumps(PREP_NOTEBOOK, indent=1, ensure_ascii=False), encoding='utf-8')
 	(HERE / 'Dillingher_Kaggle_Worker.ipynb').write_text(
 		json.dumps(WORKER_NOTEBOOK, indent=1, ensure_ascii=False), encoding='utf-8')
+	(HERE / 'Dillingher_Kaggle_GPU_Acceptance.ipynb').write_text(
+		json.dumps(GPU_NOTEBOOK, indent=1, ensure_ascii=False), encoding='utf-8')
 
 	# Fail closed: every generated code cell must compile.
-	for name in ('Dillingher_Preparar_Modelos.ipynb', 'Dillingher_Kaggle_Worker.ipynb'):
+	for name in ('Dillingher_Preparar_Modelos.ipynb', 'Dillingher_Kaggle_Worker.ipynb',
+	             'Dillingher_Kaggle_GPU_Acceptance.ipynb'):
 		data = json.loads((HERE / name).read_text(encoding='utf-8'))
 		for index, cell in enumerate(data['cells']):
 			if cell['cell_type'] == 'code':
