@@ -1,0 +1,96 @@
+{
+  "operation": "diagnose",
+  "branch": "arena/5f92beec-facefusion",
+  "startedAt": "2026-12-07T02:27:46Z",
+  "commit": "a9529bd89f90e40fc6b04771dbeed44229814e7f",
+  "runUrl": "https://github.com/sebastisnzoth/facefusion/actions/runs/47735741343",
+  "tokenPresent": true,
+  "result": {
+    "kernels": [
+      {
+        "ref": "sebastianzoth/dillingher-gpu-aceptacion",
+        "title": "Dillingher GPU Aceptacion",
+        "lastRunTime": "2026-12-07T02:23:44.94Z",
+        "totalRunningTime": null,
+        "isPrivate": false,
+        "currentVersionId": null,
+        "categoryIds": []
+      },
+      {
+        "ref": "sebastianzoth/dillingher-preparar-modelos",
+        "title": "Dillingher Preparar Modelos",
+        "lastRunTime": "2026-12-07T01:21:07.433Z",
+        "totalRunningTime": null,
+        "isPrivate": false,
+        "currentVersionId": null,
+        "categoryIds": []
+      },
+      {
+        "ref": "sebastianzoth/notebooka3020aa018",
+        "title": "notebooka3020aa018",
+        "lastRunTime": "2026-12-07T00:20:25.74Z",
+        "totalRunningTime": null,
+        "isPrivate": false,
+        "currentVersionId": null,
+        "categoryIds": []
+      },
+      {
+        "ref": "sebastianzoth/notebookcda7b31448",
+        "title": "notebookcda7b31448",
+        "lastRunTime": "2026-12-07T00:19:52.693Z",
+        "totalRunningTime": null,
+        "isPrivate": false,
+        "currentVersionId": null,
+        "categoryIds": []
+      },
+      {
+        "ref": "sebastianzoth/dillingher-video",
+        "title": "Dillingher video",
+        "lastRunTime": "2026-12-07T01:03:12.433Z",
+        "totalRunningTime": null,
+        "isPrivate": false,
+        "currentVersionId": null,
+        "categoryIds": []
+      },
+      {
+        "ref": "sebastianzoth/notebook6e4a56fea7",
+        "title": "notebook6e4a56fea7",
+        "lastRunTime": "2026-12-06T12:39:18.247Z",
+        "totalRunningTime": null,
+        "isPrivate": false,
+        "currentVersionId": null,
+        "categoryIds": []
+      }
+    ],
+    "kernelCount": 6,
+    "statuses": {
+      "sebastianzoth/dillingher-preparar-modelos": {
+        "kernel": "sebastianzoth/dillingher-preparar-modelos",
+        "state": "QUEUED",
+        "exitCode": 0,
+        "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-preparar-modelos has status \"KernelWorkerStatus.QUEUED\""
+      },
+      "sebastianzoth/dillingher-video": {
+        "kernel": "sebastianzoth/dillingher-video",
+        "state": "ERROR",
+        "exitCode": 0,
+        "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-video has status \"KernelWorkerStatus.ERROR\""
+      },
+      "sebastianzoth/dillingher-gpu-aceptacion": {
+        "kernel": "sebastianzoth/dillingher-gpu-aceptacion",
+        "state": "QUEUED",
+        "exitCode": 0,
+        "raw": "Warning: Looks like you're using an outdated `kaggle`` version (installed: {current_version}), please consider upgrading to the latest version ({latest_version_str})\nsebastianzoth/dillingher-gpu-aceptacion has status \"KernelWorkerStatus.QUEUED\""
+      }
+    },
+    "queuedOrRunning": [
+      "sebastianzoth/dillingher-preparar-modelos",
+      "sebastianzoth/dillingher-gpu-aceptacion"
+    ],
+    "interpretation": "Hay versiones encoladas/en ejecucion: Kaggle no ha asignado maquina todavia. No se generan versiones nuevas para no duplicar consumo.",
+    "apiStatus": 200,
+    "apiError": null
+  },
+  "outcome": "PASS",
+  "finishedAt": "2026-12-07T02:27:48Z"
+}
