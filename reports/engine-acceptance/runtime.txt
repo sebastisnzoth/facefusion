@@ -1,0 +1,5 @@
+cpu: 4 cores
+python: Python 3.12.16
+ffmpeg: ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers
+onnxruntime: 1.31.0 ['AzureExecutionProvider', 'CPUExecutionProvider']
+content_analyser_crc: (True, '068a6158')

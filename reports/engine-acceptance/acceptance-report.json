@@ -1,0 +1,112 @@
+{
+  "timestamp": "2026-12-07T02:00:29Z",
+  "clipSeconds": 3,
+  "resolution": "480p",
+  "aspectRatio": "16:9",
+  "models": {
+    "face_detector": "yunet (MIT)",
+    "face_swapper": "ghost_2_256 (Apache-2.0*)",
+    "lip_syncer": "edtalk_256 (Apache-2.0)",
+    "voice_extractor": "uvr_mdxnet (MIT)"
+  },
+  "tests": [
+    {
+      "id": 1,
+      "name": "Carga de fotografía",
+      "passed": true,
+      "detail": "HTTP 200, 549458 bytes, {\"uploaded\": true, \"kind\": \"photo\", \"bytes\": 549458, \"detectedFormat\": \"image/jpeg\"}"
+    },
+    {
+      "id": 2,
+      "name": "Carga de video MP4",
+      "passed": true,
+      "detail": "HTTP 200, 191675 bytes, {\"uploaded\": true, \"kind\": \"video\", \"bytes\": 191675, \"detectedFormat\": \"video/mp4 (mp42)\"}"
+    },
+    {
+      "id": 3,
+      "name": "Carga de audio WAV/MP3",
+      "passed": true,
+      "detail": "HTTP 200, 60604 bytes, {\"uploaded\": true, \"kind\": \"audio\", \"bytes\": 60604, \"detectedFormat\": \"audio/mpeg (MPEG sync)\"}"
+    },
+    {
+      "id": 4,
+      "name": "Detección facial (YuNet MIT)",
+      "passed": true,
+      "detail": "Detección facial real OK (YuNet): foto=1 rostro(s) (score 0.8579), video=5/5 cuadros (score máx. 0.8797)."
+    },
+    {
+      "id": 5,
+      "name": "Reemplazo facial (ghost_2_256)",
+      "passed": true,
+      "detail": "Estado final=completado, eventos swap=84"
+    },
+    {
+      "id": 6,
+      "name": "Sincronización labial (edtalk_256 + uvr_mdxnet)",
+      "passed": true,
+      "detail": "Estado final=completado, eventos lip=40"
+    },
+    {
+      "id": 7,
+      "name": "Exportación MP4 3s (FFmpeg H.264/AAC)",
+      "passed": true,
+      "detail": "854x480, 3.00s, h264/aac, 347713 bytes, tiempo=279.19s"
+    },
+    {
+      "id": 8,
+      "name": "Descarga del resultado MP4 (completa + Range 206)",
+      "passed": true,
+      "detail": "HTTP 200, Range=206 (1024B), 347713 bytes, sha256=2c036bea5ecd7b1d..."
+    },
+    {
+      "id": 9,
+      "name": "Protección de archivos personales y seguridad",
+      "passed": true,
+      "detail": "no_srv=401, no_job=401, bad_job=401, dl_unauth=401, spoof=422, chmod=0o700, content_analyser_crc=068a6158"
+    },
+    {
+      "id": 10,
+      "name": "Eliminación automática y manual de archivos temporales",
+      "passed": true,
+      "detail": "inputs_auto_purged=True, DELETE=200, job_dir_exists=False, post_GET=404, resp={\"deleted\": true, \"jobId\": \"252ecdf5-629c-45f5-8edb-f72550005485\", \"deletedObjects\": 1, \"message\": \"Trabajo y 1 archivo(s) temporal(es) eliminados permanentemente.\"}"
+    },
+    {
+      "id": 11,
+      "name": "Ausencia de gastos (USD 0)",
+      "passed": true,
+      "detail": "Ejecutado con modelos open-weight locales + FFmpeg en runner gratuito CI de repositorio público (USD 0, sin servicios pagos ni APIs facturables)."
+    }
+  ],
+  "observedStates": [
+    "archivo_recibido",
+    "validando_archivos",
+    "en_cola",
+    "detectando_rostro",
+    "reemplazando_rostro",
+    "sincronizando_labios",
+    "exportando_video",
+    "completado"
+  ],
+  "outputVideo": {
+    "filename": "dillingher-acceptance-3s-480p-16x9.mp4",
+    "sizeBytes": 347713,
+    "width": 854,
+    "height": 480,
+    "durationSec": 3.0,
+    "fps": 25.0,
+    "videoCodec": "h264",
+    "audioCodec": "aac",
+    "sha256": "2c036bea5ecd7b1dabe70603a7fa829de29f5425a5cb9c3ee3364180be387b6c",
+    "elapsedSec": 279.19
+  },
+  "allPassed": true,
+  "elapsedSec": 279.19,
+  "fullVideoMode": false,
+  "outputVideoVertical": {
+    "filename": "dillingher-acceptance-3s-480p-9x16.mp4",
+    "width": 480,
+    "height": 854,
+    "durationSec": 3.0,
+    "sizeBytes": 230066
+  }
+}
