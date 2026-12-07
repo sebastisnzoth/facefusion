@@ -165,11 +165,14 @@ def kernel_metadata(workdir: Path, slug: str, notebook: str, title: str, *, gpu:
 def op_status(branch: str) -> dict:
     prep = kernel_status(PREP_KERNEL)
     worker = kernel_status(WORKER_KERNEL)
+    gpu = kernel_status(GPU_KERNEL)
     result = {
         'prep': prep,
         'worker': worker,
+        'gpuAcceptance': gpu,
         'prepFiles': kernel_files(PREP_KERNEL),
         'workerFiles': kernel_files(WORKER_KERNEL) if worker['state'] != 'UNKNOWN' else [],
+        'gpuFiles': kernel_files(GPU_KERNEL) if gpu['state'] != 'UNKNOWN' else [],
         'modelDataset': {
             'slug': MODEL_DATASET,
             'exists': dataset_exists(MODEL_DATASET),
@@ -177,7 +180,7 @@ def op_status(branch: str) -> dict:
         'conclusion': {},
     }
     # Explicit, evidence based conclusion (no guessing).
-    for name, st in (('prep', prep), ('worker', worker)):
+    for name, st in (('prep', prep), ('worker', worker), ('gpu-acceptance', gpu)):
         if st['state'] in RUNNING_STATES:
             result['conclusion'][name] = f'En ejecucion/cola real: {st["state"]}. No lanzar otra version.'
         elif st['state'] == 'COMPLETE':
