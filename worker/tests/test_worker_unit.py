@@ -617,5 +617,103 @@ class StoreAndHttpSecurityTests(unittest.TestCase):
             srv.server_close()
 
 
+    def test_completed_job_reports_completado_and_records_evidence(self) -> None:
+        """Regression: a job that really finished must not be marked as error.
+
+        `process_claimed_job` used to index the `PipelineResult` dataclass like a dict at the
+        very last step, raising TypeError AFTER a successful upload and reporting the job as
+        `error`. This test would have caught it.
+        """
+        from unittest import mock
+
+        import worker.pull_worker as pull_worker
+        from worker.facefusion_runner import PipelineResult
+
+        job_id = '22222222-2222-4222-8222-222222222222'
+        tmp_root = Path(tempfile.mkdtemp(prefix='dillingher-regression-'))
+        evidence_dir = tmp_root / 'evidence'
+
+        class FakeClient:
+            worker_id = 'ci-regression-worker'
+
+            def __init__(self) -> None:
+                self.updates: list = []
+                self.uploads: list = []
+
+            def heartbeat(self, *args, **kwargs) -> None:
+                return None
+
+            def update(self, job_id_arg, status, progress, detail, **kwargs) -> None:
+                self.updates.append({'status': status, 'progress': progress, **kwargs})
+
+            def download_input(self, spec, dest: Path) -> int:
+                payload = b'fake-source-bytes'
+                Path(dest).parent.mkdir(parents=True, exist_ok=True)
+                Path(dest).write_bytes(payload)
+                return len(payload)
+
+            def upload_output(self, job_id_arg, output_spec, mp4_path: Path) -> None:
+                self.uploads.append({'job': job_id_arg, 'size': Path(mp4_path).stat().st_size})
+
+        def fake_pipeline(**kwargs) -> PipelineResult:
+            output = Path(kwargs['output_mp4_path'])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b'\x00\x00\x00\x18ftypmp42' + b'x' * 4096)
+            return PipelineResult(
+                output_path=output,
+                size_bytes=output.stat().st_size,
+                width=854,
+                height=480,
+                duration_sec=3.0,
+                fps=25.0,
+                video_codec='h264',
+                audio_codec='aac',
+                detection_summary={'faces': 1},
+                execution_provider='cpu',
+            )
+
+        class AlwaysValid:
+            valid = True
+            reason = ''
+            detected_format = 'video/mp4'
+
+        job = {
+            'id': job_id,
+            'config': {'clipSeconds': 3, 'resolution': '480p'},
+            'inputs': {
+                'video': {'url': 'https://example.invalid/video.mp4', 'filename': 'input.mp4'},
+                'photo': {'url': 'https://example.invalid/photo.jpg', 'filename': 'input.jpg'},
+                'audio': {'url': 'https://example.invalid/audio.mp3', 'filename': 'input.mp3'},
+            },
+            'outputUpload': {'strategy': 'worker_artifact_chunked', 'url': '/api/worker/artifact'},
+        }
+        client = FakeClient()
+
+        with mock.patch.object(pull_worker, 'run_studio_pipeline', fake_pipeline), \
+                mock.patch.object(pull_worker, 'validate_file_on_disk', lambda kind, path: AlwaysValid()), \
+                mock.patch.object(pull_worker, 'EVIDENCE_DIR', evidence_dir):
+            ok = pull_worker.process_claimed_job(
+                client, job, {'executionProvider': 'cpu'}, None
+            )
+
+        self.assertTrue(ok, 'un trabajo completado debe informarse como exitoso')
+        self.assertEqual(client.updates[-1]['status'], 'completado')
+        # StudioPullClient translates these snake_case kwargs to the API payload keys.
+        self.assertEqual(client.updates[-1]['output_size_bytes'], 12 + 4096)
+        self.assertTrue(client.updates[-1]['output_ready'])
+        self.assertEqual(len(client.uploads), 1, 'el MP4 debe subirse exactamente una vez')
+        self.assertNotIn(
+            'error',
+            [u['status'] for u in client.updates],
+            'un trabajo completado no debe emitir ningún estado de error',
+        )
+
+        summary = evidence_dir / 'worker-evidence.json'
+        self.assertTrue(summary.is_file(), 'debe registrarse evidencia verificable del trabajo')
+        records = json.loads(summary.read_text(encoding='utf-8'))
+        self.assertEqual(records[0]['outcome'], 'completado')
+        self.assertEqual(records[0]['jobId'], job_id)
+        self.assertEqual(len(records[0]['sha256']), 64)
+
 if __name__ == '__main__':
     unittest.main()
