@@ -96,8 +96,13 @@ export interface ConfigIssue {
 export interface ConfigDiagnostics {
   override: string | null;
   issues: ConfigIssue[];
+  notices: string[];
   vars: Record<string, EnvVarReport>;
   s3: {
+    endpointHost: string;
+    endpointHostKind: 'backblaze_b2' | 'other' | 'unknown';
+    bucket: string | null;
+    sanitized: Record<string, string[]>;
     endpointSchemeOk: boolean;
     endpointLooksValid: boolean;
     regionMatchesEndpoint: boolean | null;
@@ -130,6 +135,85 @@ export interface ServerConfig {
   diagnostics: ConfigDiagnostics;
 }
 
+export interface SanitizeReport {
+  actions: string[];
+  originalHadWhitespace: boolean;
+  originalHadQuotes: boolean;
+}
+
+/**
+ * Copy-paste artifacts in Vercel env vars are common: a trailing newline from a terminal,
+ * a value surrounded by quotes, or an endpoint pasted without `https://`. This repairs the
+ * shape deterministically (never guessing a secret) and records exactly what it changed, so
+ * the repair is visible in diagnostics instead of being silent.
+ */
+function sanitizeEndpoint(raw: string | undefined): { value: string | null; report: SanitizeReport } {
+  const report: SanitizeReport = { actions: [], originalHadWhitespace: false, originalHadQuotes: false };
+  let text = raw ?? '';
+  if (!text.trim()) return { value: null, report };
+  report.originalHadWhitespace = text !== text.trim();
+  text = text.trim();
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    text = text.slice(1, -1).trim();
+    report.originalHadQuotes = true;
+    report.actions.push('stripped_quotes');
+  }
+  text = text.replace(/\s+/g, '');
+  if (report.originalHadWhitespace) report.actions.push('trimmed_whitespace');
+  if (!/^https?:\/\//i.test(text)) {
+    text = `https://${text.replace(/^\/+/, '')}`;
+    report.actions.push('added_https_scheme');
+  }
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return { value: null, report };
+    if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+      report.actions.push('dropped_path_or_query');
+    }
+    return { value: `${parsed.protocol}//${parsed.host}`.replace(/\/+$/, ''), report };
+  } catch {
+    return { value: null, report };
+  }
+}
+
+function sanitizeBucket(raw: string | undefined): { value: string | null; report: SanitizeReport } {
+  const report: SanitizeReport = { actions: [], originalHadWhitespace: false, originalHadQuotes: false };
+  let text = raw ?? '';
+  if (!text.trim()) return { value: null, report };
+  report.originalHadWhitespace = text !== text.trim();
+  text = text.trim();
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    text = text.slice(1, -1).trim();
+    report.originalHadQuotes = true;
+    report.actions.push('stripped_quotes');
+  }
+  if (report.originalHadWhitespace) report.actions.push('trimmed_whitespace');
+  if (text.includes('/')) {
+    text = text.split('/').filter(Boolean).pop() as string;
+    report.actions.push('took_last_path_segment');
+  }
+  if (text !== text.toLowerCase()) {
+    text = text.toLowerCase();
+    report.actions.push('lowercased');
+  }
+  return { value: text || null, report };
+}
+
+function sanitizeSecret(raw: string | undefined): { value: string | null; report: SanitizeReport } {
+  const report: SanitizeReport = { actions: [], originalHadWhitespace: false, originalHadQuotes: false };
+  let text = raw ?? '';
+  if (!text.trim()) return { value: null, report };
+  report.originalHadWhitespace = text !== text.trim();
+  text = text.trim();
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+    text = text.slice(1, -1).trim();
+    report.originalHadQuotes = true;
+    report.actions.push('stripped_quotes');
+  }
+  if (report.originalHadWhitespace) report.actions.push('trimmed_whitespace');
+  return { value: text || null, report };
+}
+
 export function getServerConfig(): ServerConfig {
   const workerUrl = normalizeUrl(process.env.STUDIO_WORKER_URL);
   const workerPublicUrl = normalizeUrl(process.env.STUDIO_WORKER_PUBLIC_URL);
@@ -148,11 +232,16 @@ export function getServerConfig(): ServerConfig {
 
   const blobToken = trimOrNull(process.env.BLOB_READ_WRITE_TOKEN);
 
-  const s3Endpoint = normalizeUrl(process.env.S3_ENDPOINT);
-  const s3Bucket = trimOrNull(process.env.S3_BUCKET);
-  const s3AccessKeyId = trimOrNull(process.env.S3_ACCESS_KEY_ID);
-  const s3SecretAccessKey = trimOrNull(process.env.S3_SECRET_ACCESS_KEY);
-  const s3Region = trimOrNull(process.env.S3_REGION) || 'us-west-004';
+  const endpointSan = sanitizeEndpoint(process.env.S3_ENDPOINT);
+  const bucketSan = sanitizeBucket(process.env.S3_BUCKET);
+  const keyIdSan = sanitizeSecret(process.env.S3_ACCESS_KEY_ID);
+  const secretSan = sanitizeSecret(process.env.S3_SECRET_ACCESS_KEY);
+  const regionSan = sanitizeSecret(process.env.S3_REGION);
+  const s3Endpoint = endpointSan.value as string | null;
+  const s3Bucket = bucketSan.value as string | null;
+  const s3AccessKeyId = keyIdSan.value as string | null;
+  const s3SecretAccessKey = secretSan.value as string | null;
+  const s3Region = (regionSan.value as string | null) || 'us-west-004';
   const s3ForcePathStyle = (process.env.S3_FORCE_PATH_STYLE ?? 'true').toLowerCase() !== 'false';
 
   const hasUpstash = Boolean(upstashUrl && upstashToken);
@@ -226,11 +315,9 @@ export function getServerConfig(): ServerConfig {
     endpointSchemeOk &&
     endpointLooksValid &&
     s3BucketNameValid &&
-    regionMatchesEndpoint !== false &&
-    !s3Vars.some(([name, present]) => {
-      const raw = process.env[name];
-      return present && raw !== undefined && raw !== raw.trim();
-    });
+    regionMatchesEndpoint !== false;
+  // Whitespace/quotes are repaired by the sanitizers above and reported in
+  // diagnostics.s3.sanitized, so they do not disqualify an otherwise valid config.
 
   const s3: S3Config | null = s3Complete
     ? {
@@ -300,19 +387,6 @@ export function getServerConfig(): ServerConfig {
         message: `S3_REGION='${s3Region}' no coincide con la región del endpoint (${b2HostMatch?.[1]}).`,
       });
     }
-    for (const [name, value] of [
-      ['S3_ENDPOINT', process.env.S3_ENDPOINT],
-      ['S3_BUCKET', process.env.S3_BUCKET],
-      ['S3_ACCESS_KEY_ID', process.env.S3_ACCESS_KEY_ID],
-      ['S3_SECRET_ACCESS_KEY', process.env.S3_SECRET_ACCESS_KEY],
-    ] as const) {
-      if (value && value !== value.trim()) {
-        issues.push({
-          code: 'ENV_EDGE_WHITESPACE',
-          message: `${name} tiene espacios o saltos de línea al principio/final.`,
-        });
-      }
-    }
   }
 
   if (hasUpstash && s3 && s3Usable) {
@@ -362,11 +436,31 @@ export function getServerConfig(): ServerConfig {
     maxActiveMediaMb: clampInt(process.env.STUDIO_MAX_ACTIVE_MEDIA_MB, 2048, 64, 8000),
   };
 
+  const notices: string[] = [];
+  const sanitized: Record<string, string[]> = {};
+  for (const [name, report] of [
+    ['S3_ENDPOINT', endpointSan.report],
+    ['S3_BUCKET', bucketSan.report],
+    ['S3_ACCESS_KEY_ID', keyIdSan.report],
+    ['S3_SECRET_ACCESS_KEY', secretSan.report],
+    ['S3_REGION', regionSan.report],
+  ] as const) {
+    if (report.actions.length > 0) {
+      sanitized[name] = report.actions;
+      notices.push(`${name}: corregido automáticamente (${report.actions.join(', ')}).`);
+    }
+  }
+
   const diagnostics: ConfigDiagnostics = {
     override,
     issues,
+    notices,
     vars,
     s3: {
+      endpointHost,
+      endpointHostKind: b2HostMatch ? 'backblaze_b2' : endpointHost ? 'other' : 'unknown',
+      bucket: s3Bucket,
+      sanitized,
       endpointSchemeOk,
       endpointLooksValid,
       regionMatchesEndpoint,

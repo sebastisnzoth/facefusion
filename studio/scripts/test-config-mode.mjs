@@ -86,13 +86,46 @@ withEnv({ ...UPSTASH, ...S3_FULL, S3_SECRET_ACCESS_KEY: '', ...BLOB }, (config) 
 });
 console.log('GROUP 2 PASS: B2 incompleto → unconfigured + S3_INCOMPLETE (sin fallback silencioso)');
 
-// 3. Whitespace / empty values are reported without leaking the value.
+// 3. Copy-paste artifacts are repaired deterministically and reported (never silent).
 withEnv({ ...UPSTASH, ...S3_FULL, S3_SECRET_ACCESS_KEY: '  secret-with-spaces  ' }, (config) => {
-  const codes = config.diagnostics.issues.map((item) => item.code);
-  assert.ok(codes.includes('ENV_EDGE_WHITESPACE'));
+  assert.equal(config.mode, 'upstash_s3');
+  assert.deepEqual(config.diagnostics.s3.sanitized.S3_SECRET_ACCESS_KEY, ['trimmed_whitespace']);
+  assert.ok(config.diagnostics.notices.some((n) => n.startsWith('S3_SECRET_ACCESS_KEY')));
   assert.equal(JSON.stringify(config.diagnostics).includes('secret-with-spaces'), false, 'nunca debe exponer valores');
 });
-console.log('GROUP 3 PASS: espacios al borde detectados y ningún valor expuesto en el diagnóstico');
+console.log('GROUP 3 PASS: espacios al borde reparados + reportados, sin exponer valores');
+
+// 3.a Endpoint pasted without scheme (the real preview failure).
+withEnv({ ...UPSTASH, ...S3_FULL, S3_ENDPOINT: 's3.us-west-004.backblazeb2.com\n' }, (config) => {
+  assert.equal(config.mode, 'upstash_s3', JSON.stringify(config.diagnostics.issues));
+  assert.equal(config.diagnostics.s3.endpointHost, 's3.us-west-004.backblazeb2.com');
+  assert.equal(config.diagnostics.s3.endpointHostKind, 'backblaze_b2');
+  assert.deepEqual(config.diagnostics.s3.sanitized.S3_ENDPOINT, ['trimmed_whitespace', 'added_https_scheme']);
+});
+console.log('GROUP 3.a PASS: endpoint sin https:// y con salto de línea → reparado y validado como B2');
+
+// 3.b Bucket with quotes, uppercase and a pasted URL.
+withEnv({ ...UPSTASH, ...S3_FULL, S3_BUCKET: ' "Dillingher-Private " ' }, (config) => {
+  assert.equal(config.mode, 'upstash_s3');
+  assert.equal(config.diagnostics.s3.bucket, 'dillingher-private');
+  assert.deepEqual(
+    [...config.diagnostics.s3.sanitized.S3_BUCKET].sort(),
+    ['lowercased', 'stripped_quotes', 'trimmed_whitespace'],
+  );
+});
+withEnv({ ...UPSTASH, ...S3_FULL, S3_BUCKET: 'https://s3.us-west-004.backblazeb2.com/my-bucket' }, (config) => {
+  assert.equal(config.mode, 'upstash_s3');
+  assert.equal(config.diagnostics.s3.bucket, 'my-bucket');
+});
+console.log('GROUP 3.b PASS: bucket con comillas/mayúsculas/URL → saneado al nombre real');
+
+// 3.c Quoted secret is repaired but never rewritten in the report.
+withEnv({ ...UPSTASH, ...S3_FULL, S3_SECRET_ACCESS_KEY: '"abcDEF123456"' }, (config) => {
+  assert.equal(config.mode, 'upstash_s3');
+  assert.deepEqual(config.diagnostics.s3.sanitized.S3_SECRET_ACCESS_KEY, ['stripped_quotes']);
+  assert.equal(JSON.stringify(config.diagnostics).includes('abcDEF123456'), false);
+});
+console.log('GROUP 3.c PASS: secreto entre comillas reparado sin exponer su valor');
 
 // 4. Explicit legacy opt-in still works (no regressions for the old path).
 withEnv({ ...UPSTASH, ...BLOB, STUDIO_BACKEND_MODE: 'upstash_blob' }, (config) => {
