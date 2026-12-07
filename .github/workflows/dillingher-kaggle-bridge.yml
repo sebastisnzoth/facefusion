@@ -6,6 +6,10 @@ name: Dillingher Kaggle bridge
 # so results stay verifiable even when Actions logs are not retrievable.
 #
 # Operations: status | prepare-models | validate-models | save-worker | run-worker | verify-worker | e2e
+#
+# Triggering: workflow_dispatch (when the file exists on the default branch) or,
+# from any branch, by pushing a request file:
+#   .dillingher/requests/req-<timestamp>.txt   content: <operation> [force]
 on:
   workflow_dispatch:
     inputs:
@@ -28,7 +32,7 @@ on:
   push:
     branches: ['arena/5f92beec-facefusion']
     paths:
-      - '.dillingher/requests/**.txt'
+      - '.dillingher/requests/*.txt'
 
 permissions:
   contents: write
@@ -53,17 +57,41 @@ jobs:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
 
+      - name: Resolve requested operation (push trigger)
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          request=$(git diff --name-only HEAD~1 HEAD -- '.dillingher/requests/*.txt' | tail -1)
+          if [ -z "$request" ]; then
+            echo "No request file in this push; nothing to do."
+            echo "BRIDGE_SKIP=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "Request file: $request"
+          content=$(head -c 200 "$request")
+          echo "Requested: $content"
+          op=$(printf '%s' "$content" | awk '{print $1}')
+          flag=$(printf '%s' "$content" | awk '{print $2}')
+          case "$op" in
+            status|prepare-models|validate-models|save-worker|run-worker|verify-worker|e2e) ;;
+            *) echo "Unknown operation in request: $op" >&2; exit 45 ;;
+          esac
+          echo "BRIDGE_OPERATION=$op" >> "$GITHUB_ENV"
+          if [ "$flag" = "force" ]; then echo "BRIDGE_FORCE=1" >> "$GITHUB_ENV"; fi
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
       - name: Install official Kaggle CLI
+        if: ${{ env.BRIDGE_SKIP != '1' }}
         run: |
           python -m pip install --quiet 'kaggle>=1.6,<2' requests
           python -c "import kaggle, sys; print('kaggle cli', getattr(kaggle, '__version__', 'unknown'))"
 
       - name: Configure Kaggle credentials without printing them
+        if: ${{ env.BRIDGE_SKIP != '1' }}
         run: |
           set -euo pipefail
           if [ -z "${KAGGLE_API_TOKEN:-}" ]; then
@@ -95,6 +123,7 @@ jobs:
           PY
 
       - name: Run bridge operation
+        if: ${{ env.BRIDGE_SKIP != '1' }}
         id: bridge
         continue-on-error: true
         run: python .github/dillingher/bridge.py "$BRIDGE_OPERATION"
@@ -108,7 +137,7 @@ jobs:
           [ -f "$f" ] && cat "$f" || echo "no report produced"
 
       - name: Commit report back to branch
-        if: always()
+        if: ${{ always() && env.BRIDGE_SKIP != '1' }}
         run: |
           set -euo pipefail
           git config user.name 'dillingher-bridge'
