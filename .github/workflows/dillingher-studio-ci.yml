@@ -52,6 +52,7 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: node scripts/test-api-logic.mjs
+      - run: node scripts/test-upstash-s3-backend.mjs
       - run: npm run build
       - name: Upload dist artifact
         uses: actions/upload-artifact@v4

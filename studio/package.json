@@ -9,7 +9,8 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "typecheck": "tsc -b --noEmit && tsc -p tsconfig.api.json --noEmit",
-    "preview": "vite preview --host 0.0.0.0 --port 4173"
+    "preview": "vite preview --host 0.0.0.0 --port 4173",
+    "test:backend": "node scripts/test-upstash-s3-backend.mjs"
   },
   "dependencies": {
     "@vercel/blob": "^2.9.0",
