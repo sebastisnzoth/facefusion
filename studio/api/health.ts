@@ -1,9 +1,11 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { CHUNK_SIZE_BYTES, getServerConfig, isPullQueueMode, MAX_BYTES } from './_lib/config';
-import { getQueueHealth } from './_lib/queueBackend';
+import { getQueueHealth, probeBlobWritable } from './_lib/queueBackend';
 import { setNoStoreHeaders } from './_lib/security';
 import { getSupabaseHealth } from './_lib/supabaseBackend';
 import { fetchWorker, workerHeaders } from './_lib/workerProxy';
+
+let writeProbeCache: { at: number; ok: boolean; error?: string } | null = null;
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   setNoStoreHeaders(res);
@@ -49,27 +51,53 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (isPullQueueMode(config.mode)) {
     const q = await getQueueHealth(config);
     const blockers: string[] = [];
+
+    // A suspended / exhausted private store still answers list() calls, so the
+    // deployment used to advertise storageReady=true while every job creation
+    // failed with 502. Probe a real write (cached for 60s to stay polite).
+    let storageWritable = q.storageReady;
+    let storageError: string | undefined;
+    if (q.storageReady && (config.mode === 'vercel_blob' || config.mode === 'upstash_blob')) {
+      const cached = writeProbeCache;
+      if (cached && Date.now() - cached.at < 60_000) {
+        storageWritable = cached.ok;
+        storageError = cached.error;
+      } else {
+        const probe = await probeBlobWritable(config);
+        writeProbeCache = { at: Date.now(), ok: probe.ok, error: probe.error };
+        storageWritable = probe.ok;
+        storageError = probe.error;
+      }
+    }
+    if (!storageWritable) {
+      blockers.push(
+        `El almacenamiento privado ${config.mode} está configurado pero rechaza escrituras${
+          storageError ? `: ${storageError}` : '.'
+        } Revisá la cuota/estado del store de Vercel Blob o configurá un backend alternativo (Upstash + S3) antes de crear trabajos.`,
+      );
+    }
     if (!q.storageReady && q.error) blockers.push(q.error);
     if (!config.workerToken) {
       blockers.push(
         'Falta configurar STUDIO_WORKER_TOKEN en Vercel para autenticar workers externos en /api/worker/*.',
       );
     }
-    if (q.storageReady && q.workersOnline === 0) {
+    if (storageWritable && q.workersOnline === 0) {
       blockers.push(
         `Almacenamiento privado y cola persistente (${config.mode}) activos, pero hay 0 workers externos FaceFusion conectados. Ejecutá: python worker/pull_worker.py (Kaggle T4 x2 gratis o equipo local).`,
       );
     }
     return res.status(200).json({
       ...base,
-      configured: q.storageReady && Boolean(config.workerToken),
-      storageReady: q.storageReady,
+      configured: storageWritable && Boolean(config.workerToken),
+      storageReady: storageWritable,
+      storageWritable,
       queueReady: q.queueReady,
       queueDepth: q.queueDepth,
       workersOnline: q.workersOnline,
       workers: q.workers,
       engineStatus:
-        !q.storageReady
+        !storageWritable
           ? 'error'
           : !config.workerToken
             ? 'error'

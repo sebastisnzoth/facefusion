@@ -437,6 +437,39 @@ async function authorizeJob(
 /*  Public Studio API operations                                              */
 /* -------------------------------------------------------------------------- */
 
+/**
+ * Probe that private storage is actually WRITABLE.
+ *
+ * `blobList` keeps working on a suspended Vercel Blob store while every write is
+ * rejected ("This store has been suspended."), so a read-only check reported
+ * storageReady=true on a deployment that could not accept a single job.
+ * `/api/health` now uses this real write probe.
+ */
+export async function probeBlobWritable(
+  config: ServerConfig,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!config.blobToken) {
+    return { ok: false, error: 'BLOB_READ_WRITE_TOKEN no está configurado.' };
+  }
+  const key = `_studio/health/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.json`;
+  try {
+    await blobPut(key, JSON.stringify({ at: new Date().toISOString() }), {
+      access: 'private',
+      allowOverwrite: true,
+      addRandomSuffix: false,
+      contentType: 'application/json; charset=utf-8',
+      token: config.blobToken,
+    });
+    await del(key, { token: config.blobToken }).catch(() => undefined);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'El almacenamiento privado rechazó la escritura.',
+    };
+  }
+}
+
 export async function getQueueHealth(config: ServerConfig): Promise<{
   storageReady: boolean;
   queueReady: boolean;

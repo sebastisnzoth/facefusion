@@ -10,3 +10,4 @@ __pycache__
 node_modules/
 tests/fixtures/.generated/
 reports/e2e/*.mp4
+worker/.evidence/

@@ -82,6 +82,29 @@ def detect_provider_label() -> str:
     return os.environ.get('STUDIO_WORKER_PROVIDER', 'local')
 
 
+EVIDENCE_DIR = Path(os.environ.get('STUDIO_EVIDENCE_DIR', str(REPO_ROOT / 'worker' / '.evidence')))
+
+
+def write_evidence(payload: Dict[str, Any]) -> None:
+    """Append a real execution record (used to collect Kaggle output evidence)."""
+    try:
+        EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        path = EVIDENCE_DIR / f'{payload.get("jobId", "job")}-{stamp}.json'
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding='utf-8')
+        summary = EVIDENCE_DIR / 'worker-evidence.json'
+        records = []
+        if summary.is_file():
+            try:
+                records = json.loads(summary.read_text(encoding='utf-8'))
+            except Exception:
+                records = []
+        records.append({**payload, 'evidenceFile': path.name})
+        summary.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding='utf-8')
+        sys.stderr.write(f'[pull-worker] Evidencia registrada: {path}\n')
+    except Exception as exc:
+        sys.stderr.write(f'[pull-worker] Aviso guardando evidencia: {exc}\n')
+
 class StudioPullClient:
     def __init__(self, api_url: str, worker_token: str, worker_id: str, timeout: int = 30) -> None:
         self.api_url = api_url.rstrip('/')
@@ -369,6 +392,17 @@ def process_claimed_job(
             if p and p.exists():
                 p.unlink(missing_ok=True)
 
+        import hashlib as _hashlib
+
+        output_sha256 = ''
+        try:
+            digest = _hashlib.sha256()
+            with output_path.open('rb') as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b''):
+                    digest.update(block)
+            output_sha256 = digest.hexdigest()
+        except Exception as exc:  # evidence only, never blocks the upload
+            sys.stderr.write(f'[pull-worker] Aviso calculando sha256: {exc}\n')
         client.update(
             job_id,
             'exportando_video',
@@ -384,12 +418,31 @@ def process_claimed_job(
             f'Video MP4 listo ({result.size_bytes / (1024 * 1024):.2f} MB, {result.duration_sec:.2f}s). '
             'Archivos de entrada privados eliminados.',
             output_ready=True,
-            output_size_bytes=int(result['sizeBytes']),
-            output_duration_sec=float(result['durationSec']),
+            output_size_bytes=int(result.size_bytes),
+            output_duration_sec=float(result.duration_sec),
             purge_inputs=True,
         )
         sys.stderr.write(
             f'[pull-worker] [{job_id[:8]}] COMPLETADO: {result.size_bytes} B, {result.duration_sec:.2f}s\n'
+        )
+        write_evidence(
+            {
+                'jobId': job_id,
+                'outcome': 'completado',
+                'workerId': client.worker_id,
+                'executionProvider': result.execution_provider,
+                'width': result.width,
+                'height': result.height,
+                'durationSec': result.duration_sec,
+                'fps': result.fps,
+                'videoCodec': result.video_codec,
+                'audioCodec': result.audio_codec,
+                'sizeBytes': result.size_bytes,
+                'sha256': output_sha256,
+                'detection': result.detection_summary,
+                'gpu': gpu_name,
+                'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            }
         )
         return True
     except Exception as exc:
@@ -404,6 +457,17 @@ def process_claimed_job(
             error_code='PIPELINE_ERROR',
             error_message=err_msg,
             purge_inputs=True,
+        )
+        write_evidence(
+            {
+                'jobId': job_id,
+                'outcome': 'error',
+                'workerId': client.worker_id,
+                'error': err_msg[:2000],
+                'executionProvider': runtime.get('executionProvider'),
+                'gpu': gpu_name,
+                'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            }
         )
         return False
     finally:
@@ -440,6 +504,12 @@ def main() -> int:
     )
     parser.add_argument('--max-jobs', type=int, default=0, help='Detener luego de N trabajos (0 = ilimitado)')
     parser.add_argument('--once', action='store_true', help='Procesar como máximo 1 trabajo y salir')
+    parser.add_argument(
+        '--wait-for-job-seconds',
+        type=float,
+        default=float(os.environ.get('STUDIO_WAIT_FOR_JOB_SECONDS', '900')),
+        help='Con --once, esperar hasta N segundos a que exista un trabajo real antes de salir',
+    )
     parser.add_argument(
         '--ttl-minutes',
         type=int,
@@ -480,6 +550,7 @@ def main() -> int:
     last_hb = 0.0
     processed = 0
     limit = 1 if args.once else args.max_jobs
+    wait_deadline = time.monotonic() + max(0.0, args.wait_for_job_seconds)
 
     while not stopping.is_set():
         now = time.monotonic()
@@ -513,8 +584,13 @@ def main() -> int:
                 break
         else:
             if args.once:
-                sys.stderr.write('[pull-worker] Sin trabajos pendientes en cola (--once).\n')
-                break
+                if time.monotonic() >= wait_deadline:
+                    sys.stderr.write(
+                        '[pull-worker] Sin trabajos pendientes dentro de la ventana de espera (--once).\n'
+                    )
+                    break
+                stopping.wait(args.poll_seconds)
+                continue
             stopping.wait(args.poll_seconds)
 
     sys.stderr.write(f'[pull-worker] Finalizado. Trabajos procesados: {processed}\n')
